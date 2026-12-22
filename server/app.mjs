@@ -31,6 +31,16 @@ import {
   GATE_LABELS,
   startGateRun,
 } from './gates.mjs'
+import {
+  artifactsForRun,
+  buildReviewTargetContext,
+  findingsForRun,
+  latestEvidenceRuns,
+  serializeEvidenceFinding,
+  subjectDispositionMap,
+  upsertDisposition,
+} from './evidence-store.mjs'
+import { dispositionView } from './evidence.mjs'
 import { createGitLabService } from './gitlab.mjs'
 import { loadOrCreateSecretKey } from './secrets.mjs'
 
@@ -215,6 +225,7 @@ export function createApplication(options = {}) {
   const gitlabService = createGitLabService({
     db,
     dataRoot,
+    artifactRoot,
     secretKey: loadOrCreateSecretKey(dataRoot),
   })
   const routes = []
@@ -310,45 +321,12 @@ export function createApplication(options = {}) {
     return row
   }
 
-  function latestRunsForReview(reviewId) {
-    return db
-      .prepare(
-        `
-        SELECT gr.*
-        FROM gate_runs gr
-        WHERE gr.review_id = ?
-          AND gr.id = (
-            SELECT MAX(g2.id) FROM gate_runs g2
-            WHERE g2.review_id = gr.review_id AND g2.kind = gr.kind
-          )
-        ORDER BY gr.kind
-      `,
-      )
-      .all(reviewId)
-  }
-
-  function unresolvedBlocking(dbReviewId, tool, timestamp = nowIso()) {
-    return db
-      .prepare(
-        `
-        SELECT COUNT(*) AS count
-        FROM findings f
-        WHERE f.review_id = ? AND f.tool = ? AND f.severity = 'blocking'
-          AND NOT EXISTS (
-            SELECT 1 FROM exemptions e
-            WHERE e.review_id = f.review_id
-              AND e.fingerprint = f.fingerprint
-              AND e.expires_at >= ?
-          )
-      `,
-      )
-      .get(dbReviewId, tool, timestamp).count
-  }
-
-  function serializeFinding(row) {
+  function serializeFinding(row, disposition = null) {
+    const activeExemption =
+      disposition?.status === 'exempted' && !disposition.expired ? disposition : null
     return {
       id: row.id,
-      reviewId: row.review_id,
+      reviewId: row.subject_id,
       filePath: row.file_path,
       line: row.line,
       ruleId: row.rule_id,
@@ -357,15 +335,15 @@ export function createApplication(options = {}) {
       message: row.message,
       tool: row.tool,
       fingerprint: row.fingerprint,
-      exempted: Boolean(row.exemption_id),
-      exemption: row.exemption_id
+      exempted: Boolean(activeExemption),
+      exemption: activeExemption
         ? {
-            id: row.exemption_id,
-            reason: row.exemption_reason,
-            expiresAt: row.exemption_expires_at,
-            approverId: row.exemption_approver_id,
+            reason: activeExemption.note,
+            expiresAt: activeExemption.expiresAt,
+            approverId: activeExemption.decidedBy,
           }
         : null,
+      disposition,
     }
   }
 
@@ -427,73 +405,79 @@ export function createApplication(options = {}) {
     const traceTests = Array.from(new Set(traceRows.map((item) => item.test_case_id)))
     const traceComplete =
       traceRequirements.length > 0 && traceRequirements.every((req) => traceLinks.some((link) => link.requirementId === req && link.testCaseId))
-    const findings = db
-      .prepare(
-        `
-        SELECT f.*, e.id AS exemption_id, e.reason AS exemption_reason,
-               e.expires_at AS exemption_expires_at, e.approver_id AS exemption_approver_id
-        FROM findings f
-        LEFT JOIN exemptions e
-          ON e.review_id = f.review_id AND e.fingerprint = f.fingerprint AND e.expires_at >= ?
-        WHERE f.review_id = ?
-        ORDER BY CASE f.severity WHEN 'blocking' THEN 0 ELSE 1 END, f.file_path, f.line
-      `,
+    const reviewContext = buildReviewTargetContext({
+      review: row,
+      project: { id: row.project_id, settings_json: row.project_settings_json },
+      policy,
+    })
+    const latestRuns = latestEvidenceRuns(db, 'review', row.id)
+    const dispositions = subjectDispositionMap(db, 'review', row.id)
+    const runById = new Map(latestRuns.map((run) => [run.id, run]))
+    const rawFindings = latestRuns
+      .flatMap((run) => findingsForRun(db, run.id))
+      .map((finding) => serializeFinding(finding, dispositions.get(finding.fingerprint) || null))
+      .sort(
+        (left, right) =>
+          (left.severity === 'blocking' ? 0 : 1) - (right.severity === 'blocking' ? 0 : 1) ||
+          left.filePath.localeCompare(right.filePath) ||
+          left.line - right.line,
       )
-      .all(nowIso(), row.id)
-      .map(serializeFinding)
-    const artifactRows = db
-      .prepare(
-        `
-        SELECT a.*, gr.kind
-        FROM artifacts a JOIN gate_runs gr ON gr.id = a.gate_run_id
-        WHERE a.review_id = ? ORDER BY a.id DESC
-      `,
-      )
-      .all(row.id)
-      .map((item) => ({
-        id: item.id,
-        gateRunId: item.gate_run_id,
-        kind: item.kind,
-        fileName: item.file_name,
-        originalPath: item.original_path,
-        sha256: item.sha256,
-        size: item.size,
-        createdAt: item.created_at,
-        downloadUrl: `/api/artifacts/${item.id}/download`,
+    const artifactRows = latestRuns
+      .flatMap((run) => artifactsForRun(db, run.id))
+      .map((artifact) => ({
+        ...artifact,
+        kind: runById.get(artifact.gateRunId)?.gate_kind || null,
       }))
-    const runs = latestRunsForReview(row.id).map((run) => {
+      .sort((left, right) => right.id - left.id)
+    const runs = latestRuns.map((run) => {
       const details = parseJson(run.details_json, {})
-      let effectiveStatus = run.status
-      let effectiveSummary = run.summary
-      const findingTool =
-        run.kind === 'static'
-          ? 'StackGate 内置规则'
-          : run.kind === 'scan' && details.tool
-            ? details.tool
-            : null
-      if (run.status === 'passed' && findingTool) {
-        const unresolved = unresolvedBlocking(row.id, findingTool)
-        if (unresolved > 0) {
-          effectiveStatus = 'failed'
-          effectiveSummary = `${unresolved} 项强制发现尚未豁免或修复`
-        }
+      const fresh = run.target_context_hash === reviewContext.contextHash
+      const runFindings = findingsForRun(db, run.id).map((finding) =>
+        serializeFinding(finding, dispositions.get(finding.fingerprint) || null),
+      )
+      const unresolved = runFindings.filter(
+        (finding) => finding.severity === 'blocking' && !finding.exempted,
+      ).length
+      let effectiveStatus = fresh ? run.status : 'stale'
+      let effectiveSummary = fresh
+        ? run.summary
+        : `证据已过期，需重新运行（原状态：${run.status}）`
+      if (fresh && run.status === 'passed' && unresolved > 0) {
+        effectiveStatus = 'failed'
+        effectiveSummary = `${unresolved} 项强制发现尚未豁免或修复`
       }
       return {
         id: run.id,
-        kind: run.kind,
-        label: GATE_LABELS[run.kind] || run.kind,
+        runId: run.id,
+        targetId: run.target_id,
+        targetContextHash: run.target_context_hash,
+        kind: run.gate_kind,
+        label: GATE_LABELS[run.gate_kind] || run.gate_kind,
         status: effectiveStatus,
         recordedStatus: run.status,
+        fresh,
         summary: effectiveSummary,
         output: run.output,
         details,
+        producer: run.producer || '',
+        toolVersion: run.tool_version || '',
+        command: run.command || '',
+        environmentDigest: run.environment_digest || '',
+        rawReportPath: run.raw_report_path || '',
+        rawReportSha256: run.raw_report_sha256 || '',
+        sourceCommit: run.target_source_commit || '',
+        baseCommit: run.target_base_commit || '',
+        policyLevel: run.target_policy_level || '',
+        policyVersion: run.target_policy_version || '',
         invokedBy: run.invoked_by,
         startedAt: run.started_at,
         finishedAt: run.finished_at,
         durationMs: run.duration_ms,
+        findings: runFindings,
         artifacts: artifactRows.filter((artifact) => artifact.gateRunId === run.id),
       }
     })
+    const findings = rawFindings
 
     const blockers = []
     const hardFailures = []
@@ -545,6 +529,8 @@ export function createApplication(options = {}) {
       const label = GATE_LABELS[kind] || kind
       if (!run) {
         blockers.push(`${label} 尚未运行`)
+      } else if (run.status === 'stale') {
+        blockers.push(`${label} 证据已过期，需重新运行`)
       } else if (run.status === 'not_configured') {
         blockers.push(`${label} 尚未配置命令或报告路径`)
       } else if (run.status === 'running') {
@@ -554,7 +540,10 @@ export function createApplication(options = {}) {
       }
     }
     for (const run of runs) {
-      if (!requiredGateKinds.has(run.kind) && run.status === 'failed') {
+      if (
+        !requiredGateKinds.has(run.kind) &&
+        ['failed', 'missing_report', 'missing_metrics'].includes(run.status)
+      ) {
         hardFailures.push(`${GATE_LABELS[run.kind] || run.kind}：${run.summary}`)
       }
       if (run.status === 'running') {
@@ -907,6 +896,35 @@ export function createApplication(options = {}) {
     const risk = await gitlabService.analyzeMrRisk(ctx.user.id, Number(ctx.params.id))
     sendJson(ctx.res, 200, risk)
   })
+
+  addRoute(routes, 'GET', '/api/gitlab/mrs/:id/evidence', async (ctx) => {
+    const result = await gitlabService.getMrEvidence(ctx.user.id, Number(ctx.params.id))
+    sendJson(ctx.res, 200, result)
+  })
+
+  addRoute(routes, 'POST', '/api/gitlab/mrs/:id/evidence/:kind/run', async (ctx) => {
+    const result = await gitlabService.startMrEvidence(
+      ctx.user.id,
+      Number(ctx.params.id),
+      ctx.params.kind,
+    )
+    sendJson(ctx.res, 202, result)
+  })
+
+  addRoute(
+    routes,
+    'POST',
+    '/api/gitlab/mrs/:id/evidence/findings/:fingerprint/disposition',
+    async (ctx) => {
+      const result = await gitlabService.decideMrEvidenceFinding(
+        ctx.user.id,
+        Number(ctx.params.id),
+        ctx.params.fingerprint,
+        await ctx.body(),
+      )
+      sendJson(ctx.res, 200, result)
+    },
+  )
 
   addRoute(
     routes,
@@ -1976,7 +1994,9 @@ export function createApplication(options = {}) {
     const body = await ctx.body()
     const findingId = Number(body.findingId)
     const finding = db
-      .prepare('SELECT * FROM findings WHERE id = ? AND review_id = ?')
+      .prepare(
+        "SELECT * FROM evidence_findings WHERE id = ? AND subject_kind = 'review' AND subject_id = ?",
+      )
       .get(findingId, row.id)
     if (!finding) throw new HttpError(404, '扫描发现不存在')
     if (finding.severity !== 'blocking') throw new HttpError(400, '仅强制级发现需要申请豁免')
@@ -1998,26 +2018,15 @@ export function createApplication(options = {}) {
     const timestamp = now.toISOString()
     const expiresAt = expires.toISOString()
     transaction(db, () => {
-      db.prepare(
-        `
-        INSERT INTO exemptions (
-          review_id, fingerprint, rule_id, file_path, line, reason, approver_id, approved_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(review_id, fingerprint) DO UPDATE SET
-          reason = excluded.reason, approver_id = excluded.approver_id,
-          approved_at = excluded.approved_at, expires_at = excluded.expires_at
-      `,
-      ).run(
-        row.id,
-        finding.fingerprint,
-        finding.rule_id,
-        finding.file_path,
-        finding.line,
-        reason,
-        ctx.user.id,
-        timestamp,
+      upsertDisposition(db, {
+        subjectKind: 'review',
+        subjectId: row.id,
+        fingerprint: finding.fingerprint,
+        status: 'exempted',
+        note: reason,
+        actorId: ctx.user.id,
         expiresAt,
-      )
+      })
       audit(db, {
         actorId: ctx.user.id,
         action: 'finding.exempted',
@@ -2042,26 +2051,36 @@ export function createApplication(options = {}) {
     const rows = db
       .prepare(
         `
-        SELECT e.*, r.title AS review_title, u.display_name AS approver_name
-        FROM exemptions e
-        JOIN reviews r ON r.id = e.review_id
-        JOIN users u ON u.id = e.approver_id
-        ORDER BY e.expires_at ASC
+        SELECT d.rowid AS id, d.*, r.title AS review_title, u.display_name AS approver_name,
+               (SELECT ef.rule_id FROM evidence_findings ef
+                 WHERE ef.subject_kind = d.subject_kind AND ef.subject_id = d.subject_id
+                   AND ef.fingerprint = d.fingerprint ORDER BY ef.id DESC LIMIT 1) AS rule_id,
+               (SELECT ef.file_path FROM evidence_findings ef
+                 WHERE ef.subject_kind = d.subject_kind AND ef.subject_id = d.subject_id
+                   AND ef.fingerprint = d.fingerprint ORDER BY ef.id DESC LIMIT 1) AS file_path,
+               (SELECT ef.line FROM evidence_findings ef
+                 WHERE ef.subject_kind = d.subject_kind AND ef.subject_id = d.subject_id
+                   AND ef.fingerprint = d.fingerprint ORDER BY ef.id DESC LIMIT 1) AS line
+        FROM finding_dispositions d
+        JOIN reviews r ON r.id = d.subject_id
+        JOIN users u ON u.id = d.decided_by
+        WHERE d.subject_kind = 'review' AND d.status = 'exempted'
+        ORDER BY d.expires_at ASC
       `,
       )
       .all()
     sendJson(ctx.res, 200, {
       exemptions: rows.map((item) => ({
         id: item.id,
-        reviewId: item.review_id,
+        reviewId: item.subject_id,
         reviewTitle: item.review_title,
         fingerprint: item.fingerprint,
-        ruleId: item.rule_id,
-        filePath: item.file_path,
-        line: item.line,
-        reason: item.reason,
+        ruleId: item.rule_id || '',
+        filePath: item.file_path || '',
+        line: item.line || 0,
+        reason: item.note,
         approver: item.approver_name,
-        approvedAt: item.approved_at,
+        approvedAt: item.decided_at,
         expiresAt: item.expires_at,
         active: item.expires_at >= nowIso(),
       })),
@@ -2069,7 +2088,9 @@ export function createApplication(options = {}) {
   })
 
   addRoute(routes, 'GET', '/api/artifacts/:id/download', (ctx) => {
-    const artifact = db.prepare('SELECT * FROM artifacts WHERE id = ?').get(Number(ctx.params.id))
+    const artifact = db
+      .prepare('SELECT * FROM evidence_artifacts WHERE id = ?')
+      .get(Number(ctx.params.id))
     if (!artifact) throw new HttpError(404, '产物不存在')
     const absolute = path.resolve(artifactRoot, artifact.stored_path)
     if (!absolute.startsWith(artifactRoot + path.sep) || !existsSync(absolute)) {
@@ -2174,10 +2195,31 @@ export function createApplication(options = {}) {
         if (gate.status === 'passed') gatePass[gate.kind] = (gatePass[gate.kind] || 0) + 1
       }
     }
-    const findings = db.prepare('SELECT * FROM findings').all()
-    const exemptions = db.prepare('SELECT * FROM exemptions').all()
+    const currentFindingRows = db
+      .prepare(
+        `
+        SELECT f.* FROM evidence_findings f
+        JOIN evidence_runs er ON er.id = f.run_id
+        WHERE er.subject_kind = 'review'
+          AND er.id = (
+            SELECT MAX(e2.id) FROM evidence_runs e2
+            WHERE e2.subject_kind = er.subject_kind
+              AND e2.subject_id = er.subject_id
+              AND e2.gate_kind = er.gate_kind
+          )
+      `,
+      )
+      .all()
+    const findings = currentFindingRows
+    const exemptions = db
+      .prepare(
+        "SELECT subject_id AS review_id, fingerprint, expires_at FROM finding_dispositions WHERE subject_kind = 'review' AND status = 'exempted'",
+      )
+      .all()
     const activeExemptions = exemptions.filter((item) => item.expires_at >= nowIso()).length
-    const gateRuns = db.prepare('SELECT * FROM gate_runs').all()
+    const gateRuns = db
+      .prepare("SELECT * FROM evidence_runs WHERE subject_kind = 'review'")
+      .all()
     const completedRuns = gateRuns.filter((run) => ['passed', 'failed'].includes(run.status))
     const passedRuns = completedRuns.filter((run) => run.status === 'passed')
     const decisionRows = db
@@ -2196,8 +2238,8 @@ export function createApplication(options = {}) {
     const latestResource = db
       .prepare(
         `
-        SELECT details_json, finished_at FROM gate_runs
-        WHERE kind = 'resource' AND status = 'passed'
+        SELECT details_json, finished_at FROM evidence_runs
+        WHERE gate_kind = 'resource' AND status = 'passed' AND subject_kind = 'review'
         ORDER BY id DESC LIMIT 1
       `,
       )
@@ -2243,7 +2285,7 @@ export function createApplication(options = {}) {
             finding.severity === 'blocking' &&
             !exemptions.some(
               (exemption) =>
-                exemption.review_id === finding.review_id &&
+                exemption.review_id === finding.subject_id &&
                 exemption.fingerprint === finding.fingerprint &&
                 exemption.expires_at >= nowIso(),
             ),

@@ -349,6 +349,8 @@ try {
   review = (await request('GET', `/api/reviews/${review.id}`, undefined, admin)).data.review
   const scanGate = review.gates.find((gate) => gate.kind === 'scan')
   assert.equal(scanGate?.status, 'passed', JSON.stringify(scanGate))
+  assert.equal(scanGate?.rawReportPath, 'reports/scan.sarif')
+  assert.match(scanGate?.rawReportSha256 || '', /^[a-f0-9]{64}$/)
   assert.ok(review.findings.some((finding) => finding.ruleId === 'EXT-RULE-1' && finding.severity === 'advisory'))
   const resourceGate = review.gates.find((gate) => gate.kind === 'resource')
   assert.equal(resourceGate?.details.metrics.flashBytes, 1024)

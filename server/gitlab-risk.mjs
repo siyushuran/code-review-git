@@ -42,7 +42,7 @@ const MAX_CONTEXT_FILES = 30
 const MAX_REFERENCE_SYMBOLS = 6
 const MAX_REFERENCES_PER_SYMBOL = 24
 const MAX_FILE_REFERENCES = 80
-const RISK_ANALYZER_VERSION = '2.2.0'
+const RISK_ANALYZER_VERSION = '2.3.0'
 const REVIEW_DIMENSIONS = [
   {
     id: 'logic',
@@ -716,6 +716,26 @@ function findingTemplate(file, rule, line, message = rule.message, question = ru
   }
 }
 
+function stabilizeFindingFingerprints(findings) {
+  const ordered = [...findings].sort(
+    (left, right) =>
+      left.filePath.localeCompare(right.filePath) ||
+      left.line - right.line ||
+      left.ruleId.localeCompare(right.ruleId) ||
+      left.title.localeCompare(right.title) ||
+      left.message.localeCompare(right.message),
+  )
+  const occurrences = new Map()
+  for (const finding of ordered) {
+    const key = `${finding.ruleId}|${finding.filePath}|${finding.title}|${finding.message}`
+    const occurrence = occurrences.get(key) || 0
+    occurrences.set(key, occurrence + 1)
+    finding.fingerprint = hash(
+      `${finding.ruleId}|${finding.filePath}|${finding.title}|${occurrence}`,
+    )
+  }
+}
+
 function lineFindings(file, added, options) {
   const findings = []
   for (const item of added) {
@@ -981,6 +1001,7 @@ export async function analyzeGitlabRisk({ mr, projects, repositories: inspectedR
       ...lineFindings(file, changed.added, { allowDynamicMemory }),
       ...fileRuleFindings(file, category, changed.added, changed.removed),
     ]
+    stabilizeFindingFingerprints(findings)
     let functions = []
     let contextRepository = null
     let contextError = ''

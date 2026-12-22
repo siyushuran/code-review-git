@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { reviewTargetContext } from './evidence.mjs'
 
 export const SAFETY_LEVELS = [
   'ASIL-D',
@@ -419,6 +420,93 @@ export function initDatabase(dbPath) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS gate_targets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subject_kind TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      source_commit TEXT NOT NULL,
+      base_commit TEXT NOT NULL DEFAULT '',
+      target_commit TEXT NOT NULL DEFAULT '',
+      source_ref TEXT NOT NULL DEFAULT '',
+      target_ref TEXT NOT NULL DEFAULT '',
+      policy_level TEXT NOT NULL DEFAULT '',
+      policy_version TEXT NOT NULL DEFAULT '',
+      context_hash TEXT NOT NULL,
+      context_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (subject_kind, subject_id, context_hash)
+    );
+
+    CREATE TABLE IF NOT EXISTS evidence_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      target_id INTEGER NOT NULL REFERENCES gate_targets(id) ON DELETE CASCADE,
+      subject_kind TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      gate_kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      output TEXT NOT NULL DEFAULT '',
+      details_json TEXT NOT NULL DEFAULT '{}',
+      producer TEXT NOT NULL DEFAULT '',
+      tool_version TEXT NOT NULL DEFAULT '',
+      command TEXT NOT NULL DEFAULT '',
+      environment_json TEXT NOT NULL DEFAULT '{}',
+      environment_digest TEXT NOT NULL DEFAULT '',
+      raw_report_path TEXT NOT NULL DEFAULT '',
+      raw_report_sha256 TEXT NOT NULL DEFAULT '',
+      invoked_by INTEGER REFERENCES users(id),
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      duration_ms INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS evidence_findings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER REFERENCES evidence_runs(id) ON DELETE CASCADE,
+      target_id INTEGER NOT NULL REFERENCES gate_targets(id) ON DELETE CASCADE,
+      subject_kind TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      file_path TEXT NOT NULL,
+      line INTEGER NOT NULL,
+      rule_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      message TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS evidence_artifacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL REFERENCES evidence_runs(id) ON DELETE CASCADE,
+      target_id INTEGER NOT NULL REFERENCES gate_targets(id) ON DELETE CASCADE,
+      subject_kind TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      original_path TEXT NOT NULL,
+      stored_path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS finding_dispositions (
+      subject_kind TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      decided_by INTEGER REFERENCES users(id),
+      decided_at TEXT NOT NULL,
+      expires_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (subject_kind, subject_id, fingerprint)
+    );
+
     CREATE TABLE IF NOT EXISTS audit_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ts TEXT NOT NULL,
@@ -565,6 +653,13 @@ export function initDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_gitlab_mr_projects_mr ON gitlab_mr_projects(mr_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_gitlab_risk_analyses_mr ON gitlab_risk_analyses(mr_id, updated_at);
     CREATE INDEX IF NOT EXISTS idx_gitlab_risk_dispositions_analysis ON gitlab_risk_dispositions(analysis_id);
+    CREATE INDEX IF NOT EXISTS idx_gate_targets_subject ON gate_targets(subject_kind, subject_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_evidence_runs_subject ON evidence_runs(subject_kind, subject_id, gate_kind, id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_runs_target ON evidence_runs(target_id, gate_kind, id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_findings_run ON evidence_findings(run_id, id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_findings_subject ON evidence_findings(subject_kind, subject_id, fingerprint);
+    CREATE INDEX IF NOT EXISTS idx_evidence_artifacts_run ON evidence_artifacts(run_id, id);
+    CREATE INDEX IF NOT EXISTS idx_finding_dispositions_subject ON finding_dispositions(subject_kind, subject_id);
   `)
   const connectionColumns = db.prepare('PRAGMA table_info(gitlab_connections)').all()
   if (!connectionColumns.some((column) => column.name === 'auth_scheme')) {
@@ -576,6 +671,14 @@ export function initDatabase(dbPath) {
   const mappingColumns = db.prepare('PRAGMA table_info(gitlab_mr_projects)').all()
   if (!mappingColumns.some((column) => column.name === 'revision')) {
     db.exec("ALTER TABLE gitlab_mr_projects ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+  }
+
+  const evidenceRunColumns = db.prepare('PRAGMA table_info(evidence_runs)').all()
+  if (!evidenceRunColumns.some((column) => column.name === 'raw_report_path')) {
+    db.exec("ALTER TABLE evidence_runs ADD COLUMN raw_report_path TEXT NOT NULL DEFAULT ''")
+  }
+  if (!evidenceRunColumns.some((column) => column.name === 'raw_report_sha256')) {
+    db.exec("ALTER TABLE evidence_runs ADD COLUMN raw_report_sha256 TEXT NOT NULL DEFAULT ''")
   }
 
   const riskColumns = db.prepare('PRAGMA table_info(gitlab_risk_analyses)').all()
@@ -679,7 +782,355 @@ export function initDatabase(dbPath) {
       }
     })
   }
+  migrateLegacyEvidence(db)
   return db
+}
+
+function migrateLegacyEvidence(db) {
+  const reviewIds = db
+    .prepare(
+      `
+      SELECT DISTINCT id FROM (
+        SELECT review_id AS id FROM gate_runs
+        UNION SELECT review_id AS id FROM findings
+        UNION SELECT review_id AS id FROM artifacts
+        UNION SELECT review_id AS id FROM exemptions
+      )
+      ORDER BY id
+    `,
+    )
+    .all()
+  const legacyRiskCount = db
+    .prepare('SELECT COUNT(*) AS count FROM gitlab_risk_dispositions')
+    .get().count
+  if (reviewIds.length === 0 && legacyRiskCount === 0) return
+
+  transaction(db, () => {
+    for (const { id: reviewId } of reviewIds) {
+      const already = db
+        .prepare(
+          "SELECT 1 FROM evidence_runs WHERE subject_kind = 'review' AND subject_id = ? LIMIT 1",
+        )
+        .get(reviewId)
+      if (already) continue
+      const review = db
+        .prepare(
+          `
+          SELECT r.*, p.settings_json AS project_settings_json
+          FROM reviews r JOIN projects p ON p.id = r.project_id
+          WHERE r.id = ?
+        `,
+        )
+        .get(reviewId)
+      if (!review) continue
+      const policyRow = db
+        .prepare('SELECT * FROM policies WHERE level = ?')
+        .get(review.safety_level)
+      const policy = policyRow
+        ? policyRowToJson(policyRow)
+        : {
+            line_coverage: 0,
+            branch_coverage: 0,
+            mcdc_coverage: 0,
+            rule_profile: '',
+          }
+      const settings = normalizeProjectSettings(
+        parseJson(review.project_settings_json, {}),
+      )
+      const context = reviewTargetContext({
+        subjectId: review.id,
+        projectId: review.project_id,
+        sourceCommit: review.source_commit,
+        baseCommit: review.merge_base,
+        targetCommit: review.target_commit,
+        sourceRef: review.source_ref,
+        targetRef: review.target_ref,
+        policyLevel: review.safety_level,
+        policy,
+        settings,
+      })
+      const timestamp = nowIso()
+      db.prepare(
+        `
+        INSERT INTO gate_targets (
+          subject_kind, subject_id, project_id, source_commit, base_commit,
+          target_commit, source_ref, target_ref, policy_level, policy_version,
+          context_hash, context_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(subject_kind, subject_id, context_hash) DO NOTHING
+      `,
+      ).run(
+        context.subjectKind,
+        context.subjectId,
+        context.projectId,
+        context.sourceCommit,
+        context.baseCommit,
+        context.targetCommit,
+        context.sourceRef,
+        context.targetRef,
+        context.policyLevel,
+        context.policyVersion,
+        context.contextHash,
+        JSON.stringify(context),
+        timestamp,
+        timestamp,
+      )
+      const target = db
+        .prepare(
+          `
+          SELECT * FROM gate_targets
+          WHERE subject_kind = 'review' AND subject_id = ? AND context_hash = ?
+        `,
+        )
+        .get(reviewId, context.contextHash)
+      const runMap = new Map()
+      const legacyRuns = db
+        .prepare('SELECT * FROM gate_runs WHERE review_id = ? ORDER BY id')
+        .all(reviewId)
+      for (const run of legacyRuns) {
+        const details = parseJson(run.details_json, {})
+        const producer =
+          run.kind === 'static'
+            ? 'StackGate 内置规则'
+            : run.kind === 'scan'
+              ? String(details.tool || '外部扫描工具')
+              : ''
+        const idFree = !db.prepare('SELECT 1 FROM evidence_runs WHERE id = ?').get(run.id)
+        const insert = idFree
+          ? db.prepare(
+              `
+              INSERT INTO evidence_runs (
+                id, target_id, subject_kind, subject_id, gate_kind, status,
+                summary, output, details_json, producer, tool_version, command,
+                environment_json, environment_digest, invoked_by, started_at,
+                finished_at, duration_ms
+              ) VALUES (?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, '', '', '{"legacy":true}', '', ?, ?, ?, ?)
+            `,
+            )
+          : db.prepare(
+              `
+              INSERT INTO evidence_runs (
+                target_id, subject_kind, subject_id, gate_kind, status,
+                summary, output, details_json, producer, tool_version, command,
+                environment_json, environment_digest, invoked_by, started_at,
+                finished_at, duration_ms
+              ) VALUES (?, 'review', ?, ?, ?, ?, ?, ?, ?, '', '', '{"legacy":true}', '', ?, ?, ?, ?)
+            `,
+            )
+        const params = idFree
+          ? [
+              run.id,
+              target.id,
+              reviewId,
+              run.kind,
+              run.status,
+              run.summary,
+              run.output,
+              run.details_json,
+              producer,
+              run.invoked_by,
+              run.started_at,
+              run.finished_at,
+              run.duration_ms,
+            ]
+          : [
+              target.id,
+              reviewId,
+              run.kind,
+              run.status,
+              run.summary,
+              run.output,
+              run.details_json,
+              producer,
+              run.invoked_by,
+              run.started_at,
+              run.finished_at,
+              run.duration_ms,
+            ]
+        const inserted = insert.run(...params)
+        runMap.set(run.id, Number(inserted.lastInsertRowid))
+      }
+
+      const legacyFindings = db
+        .prepare('SELECT * FROM findings WHERE review_id = ? ORDER BY id')
+        .all(reviewId)
+      for (const finding of legacyFindings) {
+        const runId = finding.run_id === null ? null : runMap.get(finding.run_id) ?? null
+        const idFree = !db
+          .prepare('SELECT 1 FROM evidence_findings WHERE id = ?')
+          .get(finding.id)
+        if (idFree) {
+          db.prepare(
+            `
+            INSERT INTO evidence_findings (
+              id, run_id, target_id, subject_kind, subject_id, file_path, line,
+              rule_id, category, severity, message, tool, fingerprint, created_at
+            ) VALUES (?, ?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          ).run(
+            finding.id,
+            runId,
+            target.id,
+            reviewId,
+            finding.file_path,
+            finding.line,
+            finding.rule_id,
+            finding.category,
+            finding.severity,
+            finding.message,
+            finding.tool,
+            finding.fingerprint,
+            finding.created_at,
+          )
+        } else {
+          db.prepare(
+            `
+            INSERT INTO evidence_findings (
+              run_id, target_id, subject_kind, subject_id, file_path, line,
+              rule_id, category, severity, message, tool, fingerprint, created_at
+            ) VALUES (?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          ).run(
+            runId,
+            target.id,
+            reviewId,
+            finding.file_path,
+            finding.line,
+            finding.rule_id,
+            finding.category,
+            finding.severity,
+            finding.message,
+            finding.tool,
+            finding.fingerprint,
+            finding.created_at,
+          )
+        }
+      }
+
+      const legacyArtifacts = db
+        .prepare('SELECT * FROM artifacts WHERE review_id = ? ORDER BY id')
+        .all(reviewId)
+      for (const artifact of legacyArtifacts) {
+        const runId = runMap.get(artifact.gate_run_id)
+        if (!runId) continue
+        const idFree = !db
+          .prepare('SELECT 1 FROM evidence_artifacts WHERE id = ?')
+          .get(artifact.id)
+        const insert = idFree
+          ? db.prepare(
+              `
+              INSERT INTO evidence_artifacts (
+                id, run_id, target_id, subject_kind, subject_id, file_name,
+                original_path, stored_path, sha256, size, created_at
+              ) VALUES (?, ?, ?, 'review', ?, ?, ?, ?, ?, ?, ?)
+            `,
+            )
+          : db.prepare(
+              `
+              INSERT INTO evidence_artifacts (
+                run_id, target_id, subject_kind, subject_id, file_name,
+                original_path, stored_path, sha256, size, created_at
+              ) VALUES (?, ?, 'review', ?, ?, ?, ?, ?, ?, ?)
+            `,
+            )
+        const params = idFree
+          ? [
+              artifact.id,
+              runId,
+              target.id,
+              reviewId,
+              artifact.file_name,
+              artifact.original_path,
+              artifact.stored_path,
+              artifact.sha256,
+              artifact.size,
+              artifact.created_at,
+            ]
+          : [
+              runId,
+              target.id,
+              reviewId,
+              artifact.file_name,
+              artifact.original_path,
+              artifact.stored_path,
+              artifact.sha256,
+              artifact.size,
+              artifact.created_at,
+            ]
+        insert.run(...params)
+      }
+
+      const legacyExemptions = db
+        .prepare('SELECT * FROM exemptions WHERE review_id = ?')
+        .all(reviewId)
+      for (const exemption of legacyExemptions) {
+        db.prepare(
+          `
+          INSERT INTO finding_dispositions (
+            subject_kind, subject_id, fingerprint, status, note, decided_by,
+            decided_at, expires_at, created_at, updated_at
+          ) VALUES ('review', ?, ?, 'exempted', ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(subject_kind, subject_id, fingerprint) DO NOTHING
+        `,
+        ).run(
+          reviewId,
+          exemption.fingerprint,
+          exemption.reason,
+          exemption.approver_id,
+          exemption.approved_at,
+          exemption.expires_at,
+          exemption.approved_at,
+          exemption.approved_at,
+        )
+      }
+    }
+
+    const riskRows = db
+      .prepare(
+        `
+        SELECT d.fingerprint, d.status, d.note, d.decided_by, d.decided_at,
+               a.mr_id
+        FROM gitlab_risk_dispositions d
+        JOIN gitlab_risk_analyses a ON a.id = d.analysis_id
+        ORDER BY d.decided_at ASC, a.updated_at ASC
+      `,
+      )
+      .all()
+    for (const row of riskRows) {
+      const existing = db
+        .prepare(
+          `
+          SELECT updated_at FROM finding_dispositions
+          WHERE subject_kind = 'gitlab_mr' AND subject_id = ? AND fingerprint = ?
+        `,
+        )
+        .get(row.mr_id, row.fingerprint)
+      if (existing && existing.updated_at >= row.decided_at) continue
+      db.prepare(
+        `
+        INSERT INTO finding_dispositions (
+          subject_kind, subject_id, fingerprint, status, note, decided_by,
+          decided_at, expires_at, created_at, updated_at
+        ) VALUES ('gitlab_mr', ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(subject_kind, subject_id, fingerprint) DO UPDATE SET
+          status = excluded.status,
+          note = excluded.note,
+          decided_by = excluded.decided_by,
+          decided_at = excluded.decided_at,
+          updated_at = excluded.updated_at
+      `,
+      ).run(
+        row.mr_id,
+        row.fingerprint,
+        row.status,
+        row.note,
+        row.decided_by,
+        row.decided_at,
+        row.decided_at,
+        row.decided_at,
+      )
+    }
+  })
 }
 
 export function transaction(db, fn) {

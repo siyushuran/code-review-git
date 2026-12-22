@@ -1,0 +1,530 @@
+import {
+  audit,
+  normalizeProjectSettings,
+  nowIso,
+  parseJson,
+  transaction,
+} from './db.mjs'
+import {
+  EVIDENCE_KINDS,
+  EVIDENCE_LABELS,
+  dispositionView,
+  hashStable,
+  reviewTargetContext,
+  stableFindingFingerprint,
+  stableJson,
+} from './evidence.mjs'
+
+function reviewSettings(project) {
+  if (project?.settings && typeof project.settings === 'object') {
+    return normalizeProjectSettings(project.settings)
+  }
+  return normalizeProjectSettings(
+    parseJson(project?.settings_json ?? project?.project_settings_json, {}),
+  )
+}
+
+export function buildReviewTargetContext({ review, project, policy }) {
+  const settings = reviewSettings(project)
+  const source = review || {}
+  return reviewTargetContext({
+    subjectId: Number(source.id),
+    projectId: Number(source.project_id ?? source.projectId ?? project.id),
+    sourceCommit: source.source_commit ?? source.sourceCommit,
+    baseCommit: source.merge_base ?? source.mergeBase,
+    targetCommit: source.target_commit ?? source.targetCommit,
+    sourceRef: source.source_ref ?? source.sourceRef,
+    targetRef: source.target_ref ?? source.targetRef,
+    policyLevel: source.safety_level ?? source.safetyLevel,
+    policy,
+    settings,
+  })
+}
+
+export function ensureGateTarget(db, context) {
+  const timestamp = nowIso()
+  db.prepare(
+    `
+    INSERT INTO gate_targets (
+      subject_kind, subject_id, project_id, source_commit, base_commit, target_commit,
+      source_ref, target_ref, policy_level, policy_version, context_hash, context_json,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(subject_kind, subject_id, context_hash) DO NOTHING
+  `,
+  ).run(
+    context.subjectKind,
+    context.subjectId,
+    context.projectId,
+    context.sourceCommit,
+    context.baseCommit,
+    context.targetCommit,
+    context.sourceRef,
+    context.targetRef,
+    context.policyLevel,
+    context.policyVersion,
+    context.contextHash,
+    stableJson(context),
+    timestamp,
+    timestamp,
+  )
+  return db
+    .prepare(
+      `
+      SELECT * FROM gate_targets
+      WHERE subject_kind = ? AND subject_id = ? AND context_hash = ?
+    `,
+    )
+    .get(context.subjectKind, context.subjectId, context.contextHash)
+}
+
+export function createEvidenceRun(
+  db,
+  { target, gateKind, status = 'running', summary = '', invokedBy = null, startedAt = nowIso() },
+) {
+  const result = db
+    .prepare(
+      `
+      INSERT INTO evidence_runs (
+        target_id, subject_kind, subject_id, gate_kind, status, summary, output,
+        details_json, producer, tool_version, command, environment_json,
+        environment_digest, invoked_by, started_at
+      ) VALUES (?, ?, ?, ?, ?, ?, '', '{}', '', '', '', '{}', '', ?, ?)
+    `,
+    )
+    .run(
+      target.id,
+      target.subject_kind,
+      target.subject_id,
+      gateKind,
+      status,
+      summary,
+      invokedBy,
+      startedAt,
+    )
+  return db.prepare('SELECT * FROM evidence_runs WHERE id = ?').get(Number(result.lastInsertRowid))
+}
+
+export function completeEvidenceRun(
+  db,
+  {
+    run,
+    result,
+    producer,
+    toolVersion,
+    command,
+    environment,
+    rawReportPath = '',
+    rawReportSha256 = '',
+  },
+) {
+  const finishedAt = nowIso()
+  const durationMs = Math.max(
+    0,
+    Number(result.durationMs) || Date.now() - new Date(run.started_at).getTime(),
+  )
+  const environmentJson = stableJson(environment ?? {})
+  const environmentDigest = hashStable(environment ?? {})
+  transaction(db, () => {
+    db.prepare(
+      `
+      UPDATE evidence_runs
+      SET status = ?, summary = ?, output = ?, details_json = ?,
+          producer = ?, tool_version = ?, command = ?, environment_json = ?,
+          environment_digest = ?, raw_report_path = ?, raw_report_sha256 = ?,
+          finished_at = ?, duration_ms = ?
+      WHERE id = ?
+    `,
+    ).run(
+      result.status,
+      result.summary || '',
+      result.output || '',
+      JSON.stringify(result.details ?? {}),
+      producer || '',
+      toolVersion || '',
+      command || '',
+      environmentJson,
+      environmentDigest,
+      rawReportPath || '',
+      rawReportSha256 || '',
+      finishedAt,
+      durationMs,
+      run.id,
+    )
+    audit(db, {
+      actorId: run.invoked_by ?? null,
+      action: `evidence.${run.gate_kind}.${result.status}`,
+      entityType: run.subject_kind,
+      entityId: run.subject_id,
+      detail: {
+        runId: run.id,
+        targetId: run.target_id,
+        kind: run.gate_kind,
+        status: result.status,
+        summary: result.summary || '',
+        producer: producer || '',
+        environmentDigest,
+        rawReportPath: rawReportPath || '',
+        rawReportSha256: rawReportSha256 || '',
+      },
+    })
+  })
+  return db.prepare('SELECT * FROM evidence_runs WHERE id = ?').get(run.id)
+}
+
+export function reopenFixedDispositions(
+  db,
+  { subjectKind, subjectId, fingerprints, timestamp = nowIso() },
+) {
+  const update = db.prepare(
+    `
+    UPDATE finding_dispositions
+    SET status = 'reopened', updated_at = ?
+    WHERE subject_kind = ? AND subject_id = ? AND fingerprint = ? AND status = 'fixed'
+  `,
+  )
+  let reopened = 0
+  for (const fingerprint of fingerprints) {
+    reopened += Number(update.run(timestamp, subjectKind, subjectId, fingerprint).changes || 0)
+  }
+  return reopened
+}
+
+export function addEvidenceFindings(db, run, findings) {
+  db.prepare('DELETE FROM evidence_findings WHERE run_id = ?').run(run.id)
+  const sorted = [...(findings || [])].sort(
+    (left, right) =>
+      String(left.filePath || '').localeCompare(String(right.filePath || '')) ||
+      Number(left.line || 0) - Number(right.line || 0) ||
+      String(left.ruleId || '').localeCompare(String(right.ruleId || '')) ||
+      String(left.message || '').localeCompare(String(right.message || '')),
+  )
+  const occurrences = new Map()
+  const fingerprints = new Set()
+  const insert = db.prepare(
+    `
+    INSERT INTO evidence_findings (
+      run_id, target_id, subject_kind, subject_id, file_path, line, rule_id,
+      category, severity, message, tool, fingerprint, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  )
+  const timestamp = nowIso()
+  for (const finding of sorted) {
+    const key = `${finding.tool || ''}|${finding.ruleId || ''}|${finding.filePath || ''}|${finding.message || ''}`
+    const occurrence = occurrences.get(key) || 0
+    occurrences.set(key, occurrence + 1)
+    const fingerprint = stableFindingFingerprint({
+      subjectKind: run.subject_kind,
+      subjectId: run.subject_id,
+      tool: finding.tool || '',
+      ruleId: finding.ruleId || '',
+      filePath: finding.filePath || '',
+      message: finding.message || '',
+      occurrence,
+    })
+    fingerprints.add(fingerprint)
+    insert.run(
+      run.id,
+      run.target_id,
+      run.subject_kind,
+      run.subject_id,
+      finding.filePath,
+      Math.max(1, Number(finding.line) || 1),
+      finding.ruleId,
+      finding.category || '',
+      finding.severity || 'advisory',
+      finding.message || '',
+      finding.tool || '',
+      fingerprint,
+      timestamp,
+    )
+  }
+  const reopened = reopenFixedDispositions(db, {
+    subjectKind: run.subject_kind,
+    subjectId: run.subject_id,
+    fingerprints,
+    timestamp,
+  })
+  return { count: sorted.length, reopened }
+}
+
+export function countUnresolvedBlockingForRun(db, runId, timestamp = nowIso()) {
+  return db
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM evidence_findings f
+      WHERE f.run_id = ? AND f.severity = 'blocking'
+        AND NOT EXISTS (
+          SELECT 1 FROM finding_dispositions d
+          WHERE d.subject_kind = f.subject_kind
+            AND d.subject_id = f.subject_id
+            AND d.fingerprint = f.fingerprint
+            AND d.status = 'exempted'
+            AND d.expires_at IS NOT NULL
+            AND d.expires_at >= ?
+        )
+    `,
+    )
+    .get(runId, timestamp).count
+}
+
+export function addEvidenceArtifacts(db, run, artifacts) {
+  const insert = db.prepare(
+    `
+    INSERT INTO evidence_artifacts (
+      run_id, target_id, subject_kind, subject_id, file_name, original_path,
+      stored_path, sha256, size, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  )
+  const timestamp = nowIso()
+  return (artifacts || []).map((artifact) => {
+    const result = insert.run(
+      run.id,
+      run.target_id,
+      run.subject_kind,
+      run.subject_id,
+      artifact.fileName,
+      artifact.originalPath,
+      artifact.storedPath,
+      artifact.sha256,
+      artifact.size,
+      timestamp,
+    )
+    return {
+      id: Number(result.lastInsertRowid),
+      gateRunId: run.id,
+      kind: run.gate_kind,
+      fileName: artifact.fileName,
+      originalPath: artifact.originalPath,
+      sha256: artifact.sha256,
+      size: artifact.size,
+      createdAt: timestamp,
+      downloadUrl: `/api/artifacts/${Number(result.lastInsertRowid)}/download`,
+    }
+  })
+}
+
+export function hasRunningEvidence(db, { subjectKind, subjectId, gateKind }) {
+  return Boolean(
+    db
+      .prepare(
+        `
+        SELECT id FROM evidence_runs
+        WHERE subject_kind = ? AND subject_id = ? AND gate_kind = ? AND status = 'running'
+        LIMIT 1
+      `,
+      )
+      .get(subjectKind, subjectId, gateKind),
+  )
+}
+
+export function latestEvidenceRuns(db, subjectKind, subjectId) {
+  return db
+    .prepare(
+      `
+      SELECT er.*, gt.context_hash AS target_context_hash,
+             gt.source_commit AS target_source_commit,
+             gt.base_commit AS target_base_commit,
+             gt.policy_level AS target_policy_level,
+             gt.policy_version AS target_policy_version
+      FROM evidence_runs er
+      JOIN gate_targets gt ON gt.id = er.target_id
+      WHERE er.subject_kind = ? AND er.subject_id = ?
+        AND er.id = (
+          SELECT MAX(e2.id) FROM evidence_runs e2
+          WHERE e2.subject_kind = er.subject_kind
+            AND e2.subject_id = er.subject_id
+            AND e2.gate_kind = er.gate_kind
+        )
+      ORDER BY er.gate_kind
+    `,
+    )
+    .all(subjectKind, subjectId)
+}
+
+export function subjectDispositionMap(db, subjectKind, subjectId, now = nowIso()) {
+  const rows = db
+    .prepare(
+      `
+      SELECT d.*, u.display_name AS decided_by_name
+      FROM finding_dispositions d
+      LEFT JOIN users u ON u.id = d.decided_by
+      WHERE d.subject_kind = ? AND d.subject_id = ?
+    `,
+    )
+    .all(subjectKind, subjectId)
+  return new Map(
+    rows.map((row) => [
+      row.fingerprint,
+      {
+        ...dispositionView(row, now),
+        fingerprint: row.fingerprint,
+      },
+    ]),
+  )
+}
+
+export function upsertDisposition(
+  db,
+  { subjectKind, subjectId, fingerprint, status, note = '', actorId, expiresAt = null },
+) {
+  const timestamp = nowIso()
+  db.prepare(
+    `
+    INSERT INTO finding_dispositions (
+      subject_kind, subject_id, fingerprint, status, note, decided_by, decided_at,
+      expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(subject_kind, subject_id, fingerprint) DO UPDATE SET
+      status = excluded.status,
+      note = excluded.note,
+      decided_by = excluded.decided_by,
+      decided_at = excluded.decided_at,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at
+  `,
+  ).run(
+    subjectKind,
+    subjectId,
+    fingerprint,
+    status,
+    note,
+    actorId ?? null,
+    timestamp,
+    expiresAt,
+    timestamp,
+    timestamp,
+  )
+  return subjectDispositionMap(db, subjectKind, subjectId).get(fingerprint) || null
+}
+
+export function findingsForRun(db, runId) {
+  return db
+    .prepare('SELECT * FROM evidence_findings WHERE run_id = ? ORDER BY file_path, line, id')
+    .all(runId)
+}
+
+export function serializeEvidenceFinding(row, disposition = null) {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    targetId: row.target_id,
+    subjectKind: row.subject_kind,
+    subjectId: row.subject_id,
+    filePath: row.file_path,
+    line: row.line,
+    ruleId: row.rule_id,
+    category: row.category,
+    severity: row.severity,
+    message: row.message,
+    tool: row.tool,
+    fingerprint: row.fingerprint,
+    createdAt: row.created_at,
+    disposition: disposition || null,
+  }
+}
+
+export function artifactsForRun(db, runId) {
+  return db
+    .prepare('SELECT * FROM evidence_artifacts WHERE run_id = ? ORDER BY id')
+    .all(runId)
+    .map((row) => ({
+      id: row.id,
+      gateRunId: row.run_id,
+      kind: null,
+      fileName: row.file_name,
+      originalPath: row.original_path,
+      sha256: row.sha256,
+      size: row.size,
+      createdAt: row.created_at,
+      downloadUrl: `/api/artifacts/${row.id}/download`,
+    }))
+}
+
+export function serializeEvidenceRun(
+  db,
+  row,
+  { currentContextHash, dispositions, includeDetails = true },
+) {
+  const fresh = Boolean(currentContextHash) && row.target_context_hash === currentContextHash
+  const status = fresh ? row.status : row.status === 'not_run' ? 'not_run' : 'stale'
+  const details = parseJson(row.details_json, {})
+  return {
+    id: row.id,
+    runId: row.id,
+    targetId: row.target_id,
+    targetContextHash: row.target_context_hash || '',
+    sourceCommit: row.target_source_commit || '',
+    baseCommit: row.target_base_commit || '',
+    policyLevel: row.target_policy_level || '',
+    policyVersion: row.target_policy_version || '',
+    kind: row.gate_kind,
+    label: EVIDENCE_LABELS[row.gate_kind] || row.gate_kind,
+    status,
+    recordedStatus: row.status,
+    fresh,
+    summary: row.summary,
+    output: row.output,
+    details: includeDetails ? details : undefined,
+    producer: row.producer || '',
+    toolVersion: row.tool_version || '',
+    command: row.command || '',
+    environmentDigest: row.environment_digest || '',
+    rawReportPath: row.raw_report_path || '',
+    rawReportSha256: row.raw_report_sha256 || '',
+    invokedBy: row.invoked_by,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    durationMs: row.duration_ms,
+    findings: findingsForRun(db, row.id).map((finding) =>
+      serializeEvidenceFinding(finding, dispositions?.get(finding.fingerprint) || null),
+    ),
+    artifacts: artifactsForRun(db, row.id).map((artifact) => ({
+      ...artifact,
+      kind: row.gate_kind,
+    })),
+  }
+}
+
+export function getSubjectEvidence(db, { subjectKind, subjectId, currentContextHash }) {
+  const rows = latestEvidenceRuns(db, subjectKind, subjectId)
+  const byKind = new Map(rows.map((row) => [row.gate_kind, row]))
+  const dispositions = subjectDispositionMap(db, subjectKind, subjectId)
+  const kinds = EVIDENCE_KINDS.map((kind) => {
+    const row = byKind.get(kind)
+    if (!row) {
+      return {
+        kind,
+        label: EVIDENCE_LABELS[kind],
+        status: 'not_run',
+        recordedStatus: 'not_run',
+        fresh: false,
+        summary: '尚未运行',
+        runId: null,
+        findings: [],
+        artifacts: [],
+      }
+    }
+    const serialized = serializeEvidenceRun(db, row, { currentContextHash, dispositions })
+    return { ...serialized, required: undefined }
+  })
+  return {
+    currentContextHash,
+    latestTargetId: rows[0]?.target_id ?? null,
+    kinds,
+  }
+}
+
+export function deleteSubjectEvidence(db, { subjectKind, subjectId }) {
+  db.prepare('DELETE FROM gate_targets WHERE subject_kind = ? AND subject_id = ?').run(
+    subjectKind,
+    subjectId,
+  )
+  db.prepare('DELETE FROM finding_dispositions WHERE subject_kind = ? AND subject_id = ?').run(
+    subjectKind,
+    subjectId,
+  )
+}

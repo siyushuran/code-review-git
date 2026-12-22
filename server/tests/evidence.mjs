@@ -1,0 +1,562 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createApplication } from '../app.mjs'
+
+const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'stackgate-evidence-test-'))
+const repoDir = path.join(tempRoot, 'firmware')
+const relatedDir = path.join(tempRoot, 'related')
+
+function runGit(args, cwd) {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr || result.stdout}`)
+  return result.stdout.trim()
+}
+
+function initRepo(directory, files) {
+  mkdirSync(directory, { recursive: true })
+  runGit(['init', '-b', 'main'], directory)
+  runGit(['config', 'user.email', 'dev@example.local'], directory)
+  runGit(['config', 'user.name', 'Test Developer'], directory)
+  for (const [relative, content] of Object.entries(files)) {
+    const absolute = path.join(directory, relative)
+    if (path.dirname(absolute) !== directory) {
+      mkdirSync(path.dirname(absolute), { recursive: true })
+    }
+    writeFileSync(absolute, content)
+  }
+  runGit(['add', '.'], directory)
+  runGit(['commit', '-m', 'initial'], directory)
+  return runGit(['rev-parse', 'HEAD'], directory)
+}
+
+const toolFiles = {
+  'tools/build.mjs': `import { mkdirSync, writeFileSync } from 'node:fs'
+mkdirSync('out', { recursive: true })
+writeFileSync('out/firmware.bin', Buffer.from('0123456789'))
+`,
+  'tools/test.mjs': `import { mkdirSync, writeFileSync } from 'node:fs'
+mkdirSync('reports', { recursive: true })
+writeFileSync('reports/coverage.json', JSON.stringify({ line: 96, branch: 96, mcdc: 96 }))
+`,
+  'tools/noop.mjs': `console.log('scan command finished without report')
+`,
+  'tools/resource-invalid.mjs': `import { mkdirSync, writeFileSync } from 'node:fs'
+mkdirSync('reports', { recursive: true })
+writeFileSync('reports/resources.json', JSON.stringify({}))
+`,
+}
+
+const baseSha = initRepo(repoDir, {
+  'src/app.c': `#include <stdint.h>
+
+uint32_t add_bounded(uint32_t a, uint32_t b)
+{
+    return (uint32_t)(a + b);
+}
+`,
+  ...toolFiles,
+})
+runGit(['checkout', '-b', 'feature/evidence'], repoDir)
+writeFileSync(
+  path.join(repoDir, 'src', 'app.c'),
+  `#include <stdint.h>
+#include <stdio.h>
+
+void adc_format(uint32_t value)
+{
+    char buffer[16];
+    sprintf(buffer, "%u", value);
+}
+`,
+)
+runGit(['add', '.'], repoDir)
+runGit(['commit', '-m', 'feat: add adc formatter'], repoDir)
+const headSha = runGit(['rev-parse', 'HEAD'], repoDir)
+
+const relatedSha = initRepo(relatedDir, {
+  'consumer.c': 'void consume(void) {}\n',
+})
+
+const glUser = { id: 42, username: 'reviewer', name: 'Reviewer', avatar_url: null, web_url: null }
+const token = 'glpat-evidence-test-token-1234'
+let gitlabBase = ''
+
+function mrDetail() {
+  return {
+    id: 7077,
+    iid: 77,
+    project_id: 101,
+    title: 'feat: add adc formatter',
+    description: 'evidence test MR',
+    state: 'opened',
+    draft: false,
+    web_url: `${gitlabBase}/gc9005/firmware/-/merge_requests/77`,
+    author: glUser,
+    source_branch: 'feature/evidence',
+    target_branch: 'main',
+    sha: headSha,
+    diff_refs: { base_sha: baseSha, start_sha: baseSha, head_sha: headSha },
+    merge_status: 'can_be_merged',
+    detailed_merge_status: 'mergeable',
+    has_conflicts: false,
+    blocking_discussions_resolved: true,
+    reviewers: [glUser],
+    assignees: [],
+    labels: [],
+    references: { full: 'gc9005/firmware!77' },
+    user_notes_count: 0,
+    created_at: '2026-12-20T07:30:00.000Z',
+    updated_at: '2026-12-20T09:30:00.000Z',
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      resolve(raw ? JSON.parse(raw) : {})
+    })
+  })
+}
+
+function send(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'x-next-page': '',
+  })
+  res.end(body)
+}
+
+const gitlab = createServer(async (req, res) => {
+  const authHeader = req.headers['private-token']
+  const bearer = req.headers.authorization
+  if (authHeader !== token && bearer !== `Bearer ${token}`) {
+    send(res, 401, { message: '401 Unauthorized' })
+    return
+  }
+  const url = new URL(req.url, gitlabBase)
+  const pathname = url.pathname
+  const method = req.method
+  await readBody(req)
+  if (method === 'GET' && pathname === '/api/v4/user') {
+    send(res, 200, glUser)
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/merge_requests') {
+    const scope = url.searchParams.get('scope')
+    if (scope === 'assigned_to_me' || scope === 'created_by_me') send(res, 200, [])
+    else send(res, 200, [mrDetail()])
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/101') {
+    send(res, 200, { id: 101, path_with_namespace: 'gc9005/firmware' })
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/101/merge_requests/77') {
+    send(res, 200, mrDetail())
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/101/merge_requests/77/approvals') {
+    send(res, 200, {
+      approvals_required: 1,
+      approvals_left: 1,
+      approved_by: [],
+      user_can_approve: true,
+      user_has_approved: false,
+    })
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/101/merge_requests/77/diffs') {
+    send(res, 200, [
+      {
+        old_path: 'src/app.c',
+        new_path: 'src/app.c',
+        new_file: false,
+        renamed_file: false,
+        deleted_file: false,
+        generated_file: false,
+        diff: `@@ -1,6 +1,11 @@
+ #include <stdint.h>
++#include <stdio.h>
+ 
+-uint32_t add_bounded(uint32_t a, uint32_t b)
+-{
+-    return (uint32_t)(a + b);
+-}
++void adc_format(uint32_t value)
++{
++    char buffer[16];
++    sprintf(buffer, "%u", value);
++}
+`,
+      },
+    ])
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/101/merge_requests/77/discussions') {
+    send(res, 200, [])
+    return
+  }
+  send(res, 404, { message: `unhandled ${method} ${pathname}` })
+})
+
+await new Promise((resolve) => gitlab.listen(0, '127.0.0.1', resolve))
+gitlabBase = `http://127.0.0.1:${gitlab.address().port}`
+
+const app = createApplication({ dataRoot: path.join(tempRoot, 'data') })
+await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+const base = `http://127.0.0.1:${app.server.address().port}`
+
+async function request(method, url, body, cookie) {
+  const response = await fetch(`${base}${url}`, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await response.text()
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    data = text
+  }
+  const setCookie = response.headers.get('set-cookie')
+  return {
+    status: response.status,
+    data,
+    cookie: setCookie ? setCookie.split(';')[0] : cookie,
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 30000) {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    const value = await predicate()
+    if (value) return value
+    await new Promise((resolve) => setTimeout(resolve, 120))
+  }
+  throw new Error('waitFor timeout')
+}
+
+try {
+  const setup = await request('POST', '/api/auth/setup', {
+    username: 'admin',
+    displayName: 'Admin',
+    password: 'AdminPass123!',
+  })
+  assert.equal(setup.status, 201)
+  const cookie = setup.cookie
+
+  const projectResponse = await request(
+    'POST',
+    '/api/projects',
+    {
+      name: 'GC9005 Firmware',
+      localPath: repoDir,
+      domain: '硬件驱动层',
+      settings: {
+        requiredGates: ['static', 'build', 'test'],
+        build: { command: 'node tools/build.mjs', timeoutSec: 60, artifacts: ['out/*.bin'] },
+        test: {
+          command: 'node tools/test.mjs',
+          timeoutSec: 60,
+          coveragePath: 'reports/coverage.json',
+        },
+        scan: {
+          command: 'node tools/noop.mjs',
+          timeoutSec: 60,
+          sarifPath: 'reports/never.sarif',
+        },
+        resource: {
+          command: 'node tools/resource-invalid.mjs',
+          timeoutSec: 60,
+          metricsPath: 'reports/resources.json',
+          flashBudgetBytes: 2048,
+        },
+      },
+    },
+    cookie,
+  )
+  assert.equal(projectResponse.status, 201, JSON.stringify(projectResponse.data))
+  const project = projectResponse.data.project
+
+  const reviewResponse = await request(
+    'POST',
+    '/api/reviews',
+    {
+      projectId: project.id,
+      title: 'evidence lifecycle review',
+      description: 'evidence abstraction test',
+      sourceRef: 'feature/evidence',
+      targetRef: 'main',
+      safetyLevel: 'QA',
+      domain: '硬件驱动层',
+    },
+    cookie,
+  )
+  assert.equal(reviewResponse.status, 201, JSON.stringify(reviewResponse.data))
+  const reviewId = reviewResponse.data.review.id
+
+  const startBuild = await request(
+    'POST',
+    `/api/reviews/${reviewId}/gates/build/run`,
+    undefined,
+    cookie,
+  )
+  assert.equal(startBuild.status, 202)
+  await waitFor(async () => {
+    const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+    const gate = current.data.review.gates.find((item) => item.kind === 'build')
+    return gate && gate.status === 'passed' ? gate : null
+  })
+  let review = (await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)).data.review
+  let buildGate = review.gates.find((item) => item.kind === 'build')
+  assert.equal(buildGate.fresh, true)
+  assert.equal(buildGate.producer, '项目构建命令')
+  assert.match(buildGate.environmentDigest, /^[a-f0-9]{64}$/)
+  assert.equal(buildGate.artifacts.length, 1)
+  const artifactResponse = await fetch(`${base}${buildGate.artifacts[0].downloadUrl}`, {
+    headers: { Cookie: cookie },
+  })
+  assert.equal(artifactResponse.status, 200)
+  assert.ok((await artifactResponse.arrayBuffer()).byteLength > 0)
+
+  assert.ok(
+    app.db
+      .prepare("SELECT COUNT(*) AS count FROM gate_targets WHERE subject_kind = 'review'")
+      .get().count >= 1,
+  )
+  assert.ok(
+    app.db
+      .prepare("SELECT COUNT(*) AS count FROM evidence_runs WHERE subject_kind = 'review'")
+      .get().count >= 1,
+  )
+
+  const policies = (await request('GET', '/api/policies', undefined, cookie)).data.policies
+  const qa = policies.find((item) => item.level === 'QA')
+  const policyUpdate = await request(
+    'PUT',
+    '/api/policies/QA',
+    { ...qa, lineCoverage: 80, branchCoverage: 0, mcdcCoverage: 0 },
+    cookie,
+  )
+  assert.equal(policyUpdate.status, 200, JSON.stringify(policyUpdate.data))
+  review = (await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)).data.review
+  buildGate = review.gates.find((item) => item.kind === 'build')
+  assert.equal(buildGate.status, 'stale')
+  assert.equal(buildGate.fresh, false)
+  assert.ok(review.blockers.some((item) => item.includes('证据已过期')))
+  await request('POST', `/api/reviews/${reviewId}/gates/build/run`, undefined, cookie)
+  await waitFor(async () => {
+    const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+    const gate = current.data.review.gates.find((item) => item.kind === 'build')
+    return gate && gate.status === 'passed' && gate.fresh ? gate : null
+  })
+  assert.ok(
+    app.db
+      .prepare("SELECT COUNT(*) AS count FROM gate_targets WHERE subject_kind = 'review'")
+      .get().count >= 2,
+  )
+
+  await request('POST', `/api/reviews/${reviewId}/gates/scan/run`, undefined, cookie)
+  const scanGate = await waitFor(async () => {
+    const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+    const gate = current.data.review.gates.find((item) => item.kind === 'scan')
+    return gate && gate.status !== 'running' ? gate : null
+  })
+  assert.equal(scanGate.status, 'missing_report')
+  await request('POST', `/api/reviews/${reviewId}/gates/resource/run`, undefined, cookie)
+  const resourceGate = await waitFor(async () => {
+    const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+    const gate = current.data.review.gates.find((item) => item.kind === 'resource')
+    return gate && gate.status !== 'running' ? gate : null
+  })
+  assert.equal(resourceGate.status, 'missing_metrics')
+  assert.equal(resourceGate.rawReportPath, 'reports/resources.json')
+  assert.match(resourceGate.rawReportSha256, /^[a-f0-9]{64}$/)
+  assert.equal(scanGate.rawReportPath, '')
+
+  const relatedProjectResponse = await request(
+    'POST',
+    '/api/projects',
+    { name: 'Related Firmware', localPath: relatedDir, domain: '应用层', settings: {} },
+    cookie,
+  )
+  assert.equal(relatedProjectResponse.status, 201)
+  const relatedProject = relatedProjectResponse.data.project
+
+  const connectionResponse = await request(
+    'POST',
+    '/api/gitlab/connections',
+    { name: 'Mock GitLab', baseUrl: gitlabBase, token },
+    cookie,
+  )
+  assert.equal(connectionResponse.status, 201, JSON.stringify(connectionResponse.data))
+  const connectionId = connectionResponse.data.connection.id
+  const syncResponse = await request(
+    'POST',
+    `/api/gitlab/connections/${connectionId}/sync`,
+    undefined,
+    cookie,
+  )
+  assert.equal(syncResponse.status, 200, JSON.stringify(syncResponse.data))
+  const mrList = await request('GET', '/api/gitlab/mrs', undefined, cookie)
+  assert.equal(mrList.status, 200)
+  const mr = mrList.data.mrs.find((item) => item.iid === 77)
+  assert.ok(mr)
+
+  const mapResponse = await request(
+    'PUT',
+    `/api/gitlab/mrs/${mr.id}/projects`,
+    { projects: [{ projectId: project.id, revision: '' }] },
+    cookie,
+  )
+  assert.equal(mapResponse.status, 200, JSON.stringify(mapResponse.data))
+  assert.equal(mapResponse.data.evidence.kinds.length, 5)
+  assert.ok(mapResponse.data.evidence.kinds.every((item) => item.status === 'not_run'))
+
+  const evidenceStart = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/build/run`,
+    undefined,
+    cookie,
+  )
+  assert.equal(evidenceStart.status, 202, JSON.stringify(evidenceStart.data))
+  const evidenceBuild = await waitFor(async () => {
+    const current = await request('GET', `/api/gitlab/mrs/${mr.id}/evidence`, undefined, cookie)
+    const build = current.data.evidence.kinds.find((item) => item.kind === 'build')
+    return build && build.status === 'passed' && build.fresh ? build : null
+  })
+  assert.equal(evidenceBuild.fresh, true)
+  assert.equal(evidenceBuild.artifacts.length, 1)
+
+  const combinedMap = await request(
+    'PUT',
+    `/api/gitlab/mrs/${mr.id}/projects`,
+    {
+      projects: [
+        { projectId: project.id, revision: '' },
+        { projectId: relatedProject.id, revision: relatedSha },
+      ],
+    },
+    cookie,
+  )
+  assert.equal(combinedMap.status, 200, JSON.stringify(combinedMap.data))
+  const staleBuild = combinedMap.data.evidence.kinds.find((item) => item.kind === 'build')
+  assert.equal(staleBuild.status, 'stale')
+  assert.equal(staleBuild.fresh, false)
+  assert.ok(
+    app.db
+      .prepare("SELECT COUNT(*) AS count FROM evidence_runs WHERE subject_kind = 'gitlab_mr'")
+      .get().count >= 1,
+  )
+  const rerun = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/build/run`,
+    undefined,
+    cookie,
+  )
+  assert.equal(rerun.status, 202)
+  await waitFor(async () => {
+    const current = await request('GET', `/api/gitlab/mrs/${mr.id}/evidence`, undefined, cookie)
+    const build = current.data.evidence.kinds.find((item) => item.kind === 'build')
+    return build && build.status === 'passed' && build.fresh ? build : null
+  })
+
+  const analyze = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/risk/analyze`,
+    undefined,
+    cookie,
+  )
+  assert.equal(analyze.status, 200, JSON.stringify(analyze.data))
+  const analysis = analyze.data.analysis
+  assert.ok(analysis)
+  const allFindings = [
+    ...(analysis.topFindings || []),
+    ...(analysis.files || []).flatMap((file) => file.findings || []),
+  ]
+  const targetFinding = allFindings.find((item) => item.fingerprint)
+  assert.ok(targetFinding, 'risk analysis should produce at least one deterministic finding')
+  const fixed = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/risk/analyses/${analysis.id}/findings/${targetFinding.fingerprint}/disposition`,
+    { status: 'fixed', note: '已修改' },
+    cookie,
+  )
+  assert.equal(fixed.status, 200, JSON.stringify(fixed.data))
+  const fixedFinding = [
+    ...(fixed.data.analysis.topFindings || []),
+    ...(fixed.data.analysis.files || []).flatMap((file) => file.findings || []),
+  ].find((item) => item.fingerprint === targetFinding.fingerprint)
+  assert.equal(fixedFinding.disposition.status, 'fixed')
+  const reanalyze = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/risk/analyze`,
+    undefined,
+    cookie,
+  )
+  assert.equal(reanalyze.status, 200, JSON.stringify(reanalyze.data))
+  const reopenedFinding = [
+    ...(reanalyze.data.analysis.topFindings || []),
+    ...(reanalyze.data.analysis.files || []).flatMap((file) => file.findings || []),
+  ].find((item) => item.fingerprint === targetFinding.fingerprint)
+  assert.equal(reopenedFinding.disposition.status, 'reopened')
+  assert.ok(
+    app.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM finding_dispositions WHERE subject_kind = 'gitlab_mr'",
+      )
+      .get().count >= 1,
+  )
+
+  const audit = await request('GET', '/api/audit', undefined, cookie)
+  const chain = await request('GET', '/api/health', undefined, cookie)
+  assert.equal(chain.status, 200)
+  assert.ok(audit.data.events.some((event) => event.action.startsWith('evidence.')))
+  assert.ok(
+    app.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM audit_log WHERE action LIKE 'gitlab.risk.finding.%'",
+      )
+      .get().count >= 1,
+  )
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        reviewId,
+        gitlabMrId: mr.id,
+        statuses: {
+          build: 'passed/stale/rerun',
+          scan: scanGate.status,
+          resource: resourceGate.status,
+        },
+        unifiedTargets: app.db.prepare('SELECT COUNT(*) AS count FROM gate_targets').get().count,
+        unifiedEvidence: app.db.prepare('SELECT COUNT(*) AS count FROM evidence_runs').get().count,
+        dispositions: app.db
+          .prepare('SELECT COUNT(*) AS count FROM finding_dispositions')
+          .get().count,
+      },
+      null,
+      2,
+    ),
+  )
+} finally {
+  await new Promise((resolve) => app.server.close(resolve))
+  app.close()
+  await new Promise((resolve) => gitlab.close(resolve))
+  rmSync(tempRoot, { recursive: true, force: true })
+}

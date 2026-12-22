@@ -10,7 +10,7 @@
     "start": "node scripts/server.mjs",
     "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
     "preview": "vite preview",
-    "test:server": "node --disable-warning=ExperimentalWarning server/tests/integration.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk-refresh.mjs",
+    "test:server": "node --disable-warning=ExperimentalWarning server/tests/integration.mjs && node --disable-warning=ExperimentalWarning server/tests/evidence.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk-refresh.mjs",
     "test:gitlab": "node --disable-warning=ExperimentalWarning server/tests/gitlab.mjs"
   },
   "dependencies": {

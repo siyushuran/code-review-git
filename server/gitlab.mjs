@@ -1,15 +1,33 @@
 import path from 'node:path'
-import { audit, nowIso, parseJson, transaction } from './db.mjs'
+import {
+  audit,
+  normalizeProjectSettings,
+  nowIso,
+  parseJson,
+  transaction,
+} from './db.mjs'
 import { git, HttpError, refreshRepository, resolveCommit } from './git.mjs'
 import {
   analyzeGitlabRisk,
   inspectRiskRepositories,
+  mappingHash,
   riskDatabaseInput,
+  riskDiffFingerprint,
   riskSubjectHash,
   riskSubjectInput,
   scoreProjectSuggestion,
 } from './gitlab-risk.mjs'
 import { decryptSecret, encryptSecret } from './secrets.mjs'
+import { EVIDENCE_KINDS, evidencePolicy, gitlabTargetContext } from './evidence.mjs'
+import {
+  deleteSubjectEvidence,
+  ensureGateTarget,
+  getSubjectEvidence,
+  reopenFixedDispositions,
+  subjectDispositionMap,
+  upsertDisposition,
+} from './evidence-store.mjs'
+import { startGateExecution } from './gates.mjs'
 
 const MAX_SYNC_MRS = 100
 const REQUEST_TIMEOUT_MS = 20_000
@@ -375,8 +393,9 @@ async function mapLimit(items, limit, worker) {
   return results
 }
 
-export function createGitLabService({ db, dataRoot, secretKey }) {
+export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
   const activeRiskAnalyses = new Set()
+  const evidenceArtifactRoot = path.resolve(artifactRoot ?? path.join(dataRoot, 'artifacts'))
 
   function getConnectionRow(id, ownerId, includeToken = true) {
     const row = db.prepare('SELECT * FROM gitlab_connections WHERE id = ?').get(Number(id))
@@ -649,30 +668,6 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     )
   }
 
-  function storedDispositions(analysisId) {
-    return new Map(
-      db
-        .prepare(
-          `
-          SELECT d.fingerprint, d.status, d.note, d.decided_at, u.display_name AS decided_by_name
-          FROM gitlab_risk_dispositions d
-          LEFT JOIN users u ON u.id = d.decided_by
-          WHERE d.analysis_id = ?
-        `,
-        )
-        .all(analysisId)
-        .map((row) => [
-          row.fingerprint,
-          {
-            status: row.status,
-            note: row.note,
-            decidedAt: row.decided_at,
-            decidedByName: row.decided_by_name || '',
-          },
-        ]),
-    )
-  }
-
   function decorateFindings(findings, dispositions) {
     return (findings || []).map((finding) => ({
       ...finding,
@@ -684,7 +679,7 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     if (!row) return null
     const result = parseJson(row.result_json, {})
     const storedInput = parseJson(row.input_json, {})
-    const dispositions = storedDispositions(row.id)
+    const dispositions = subjectDispositionMap(db, 'gitlab_mr', mrRow.id)
     let fresh = true
     let staleReason = null
     if (row.head_sha !== mrRow.sha) {
@@ -740,6 +735,36 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     }
   }
 
+  function evidenceTargetContextFor(mr, mappings, repositories) {
+    if (mappings.length === 0) return null
+    const primary = mappings.find((item) => item.is_primary) || mappings[0]
+    const settings = normalizeProjectSettings(parseJson(primary.settings_json, {}))
+    return gitlabTargetContext({
+      subjectId: mr.id,
+      primaryProjectId: primary.id,
+      headSha: mr.sha || mr.headSha,
+      mergeBaseSha: mr.mergeBaseSha,
+      baseSha: mr.baseSha,
+      startSha: mr.startSha,
+      sourceBranch: mr.sourceBranch,
+      targetBranch: mr.targetBranch,
+      diffHash: riskDiffFingerprint(mr),
+      mappingHash: mappingHash(mappings),
+      mappings,
+      repositories,
+      settings,
+    })
+  }
+
+  function subjectEvidenceFor(mr, mappings, repositories) {
+    const context = evidenceTargetContextFor(mr, mappings, repositories)
+    return getSubjectEvidence(db, {
+      subjectKind: 'gitlab_mr',
+      subjectId: mr.id,
+      currentContextHash: context?.contextHash || '',
+    })
+  }
+
   async function getMrRisk(ownerId, mrId) {
     const row = getOwnedMrRow(ownerId, mrId)
     const mr = getMr(ownerId, row.id)
@@ -770,6 +795,7 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
       },
       suggestions: await projectSuggestions(mr, confirmedIds),
       analysis: serializeRiskAnalysis(analysisRows[0], mr, currentSubject),
+      evidence: subjectEvidenceFor(mr, mappings, repositories),
     }
   }
 
@@ -952,6 +978,18 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
             'SELECT id FROM gitlab_risk_analyses WHERE mr_id = ? AND subject_hash = ?',
           )
           .get(mrRow.id, subjectHash).id
+        const fingerprints = [
+          ...(result.topFindings || []),
+          ...(result.files || []).flatMap((file) => file.findings || []),
+        ]
+          .map((finding) => finding.fingerprint)
+          .filter(Boolean)
+        const reopened = reopenFixedDispositions(db, {
+          subjectKind: 'gitlab_mr',
+          subjectId: mrRow.id,
+          fingerprints: new Set(fingerprints),
+          timestamp,
+        })
         audit(db, {
           actorId: ownerId,
           action: 'gitlab.risk.analyzed',
@@ -965,6 +1003,7 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
             analyzerVersion: input.analyzerVersion,
             projectIds: projects.map((item) => Number(item.id)),
             summary: result.summary,
+            reopened,
           },
         })
       })
@@ -1025,8 +1064,8 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
       throw new HttpError(409, '该风险分析已过期，请先重新分析当前提交')
     }
     const status = String(body.status || '')
-    if (!['confirmed', 'dismissed'].includes(status)) {
-      throw new HttpError(400, '处置状态必须为 confirmed 或 dismissed')
+    if (!['confirmed', 'dismissed', 'fixed', 'reopened'].includes(status)) {
+      throw new HttpError(400, '处置状态必须为 confirmed、dismissed、fixed 或 reopened')
     }
     const note = String(body.note || '').trim()
     if (note.length > 1000) throw new HttpError(400, '处置说明不能超过 1000 字符')
@@ -1041,20 +1080,15 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     if (!findings.some((item) => item.fingerprint === fingerprint)) {
       throw new HttpError(404, '风险发现不存在')
     }
-    const timestamp = nowIso()
     transaction(db, () => {
-      db.prepare(
-        `
-        INSERT INTO gitlab_risk_dispositions (
-          analysis_id, fingerprint, status, note, decided_by, decided_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(analysis_id, fingerprint) DO UPDATE SET
-          status = excluded.status,
-          note = excluded.note,
-          decided_by = excluded.decided_by,
-          decided_at = excluded.decided_at
-      `,
-      ).run(analysis.id, fingerprint, status, note, ownerId, timestamp)
+      upsertDisposition(db, {
+        subjectKind: 'gitlab_mr',
+        subjectId: row.id,
+        fingerprint,
+        status,
+        note,
+        actorId: ownerId,
+      })
       audit(db, {
         actorId: ownerId,
         action: `gitlab.risk.finding.${status}`,
@@ -1069,6 +1103,12 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
   function deleteConnection(ownerId, id) {
     const row = getConnectionRow(id, ownerId)
     transaction(db, () => {
+      const mrIds = db
+        .prepare('SELECT id FROM gitlab_mrs WHERE connection_id = ?')
+        .all(row.id)
+      for (const item of mrIds) {
+        deleteSubjectEvidence(db, { subjectKind: 'gitlab_mr', subjectId: item.id })
+      }
       db.prepare('DELETE FROM gitlab_connections WHERE id = ?').run(row.id)
       audit(db, {
         actorId: ownerId,
@@ -1839,6 +1879,115 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     )
   }
 
+  async function getMrEvidence(ownerId, mrId) {
+    const row = getOwnedMrRow(ownerId, mrId)
+    const mr = getMr(ownerId, row.id)
+    const mappings = confirmedProjectsForMr(row.id)
+    const repositories = await inspectRiskRepositories(mr, mappings)
+    return {
+      mrId: row.id,
+      currentHeadSha: mr.sha,
+      mapping: {
+        confirmed: mappings.length > 0,
+        projects: mappings.map(serializeProjectMapping),
+      },
+      evidence: subjectEvidenceFor(mr, mappings, repositories),
+    }
+  }
+
+  async function startMrEvidence(ownerId, mrId, kind) {
+    if (!EVIDENCE_KINDS.includes(kind)) {
+      throw new HttpError(400, `未知门禁类型：${kind}`)
+    }
+    const row = getOwnedMrRow(ownerId, mrId)
+    const mr = getMr(ownerId, row.id)
+    if (!mr.sha) throw new HttpError(409, 'MR 缺少 head SHA，无法绑定门禁证据')
+    const mappings = confirmedProjectsForMr(row.id)
+    if (mappings.length === 0) {
+      throw new HttpError(400, '请先确认至少一个本地项目映射，再运行门禁取证')
+    }
+    const repositories = await inspectRiskRepositories(mr, mappings)
+    const primary = mappings.find((item) => item.is_primary) || mappings[0]
+    const primaryRepository = repositories.find(
+      (item) => Number(item.id) === Number(primary.id),
+    )
+    if (!primaryRepository?.readable) {
+      throw new HttpError(409, `主项目“${primary.name}”的本地仓库不可用，无法运行门禁取证`)
+    }
+    if (!primaryRepository.commitPresent) {
+      throw new HttpError(
+        409,
+        `主项目“${primary.name}”的本地仓库缺少 MR 当前提交，请管理员刷新仓库后重试`,
+      )
+    }
+    const context = evidenceTargetContextFor(mr, mappings, repositories)
+    const target = ensureGateTarget(db, context)
+    const primaryProject = db
+      .prepare('SELECT * FROM projects WHERE id = ?')
+      .get(Number(primary.id))
+    if (!primaryProject) throw new HttpError(404, '本地主项目不存在')
+    const started = startGateExecution({
+      db,
+      artifactRoot: evidenceArtifactRoot,
+      target,
+      project: primaryProject,
+      policy: evidencePolicy(),
+      kind,
+      actorId: ownerId,
+      diffProvider: async () => ({
+        baseCommit: mr.mergeBaseSha || mr.baseSha || '',
+        sourceCommit: mr.sha || mr.headSha,
+        files: mr.diff?.files || [],
+      }),
+    })
+    return {
+      ...started,
+      mrId: row.id,
+      evidence: subjectEvidenceFor(mr, mappings, repositories),
+    }
+  }
+
+  async function decideMrEvidenceFinding(ownerId, mrId, fingerprint, body) {
+    const row = getOwnedMrRow(ownerId, mrId)
+    const exists = db
+      .prepare(
+        `
+        SELECT 1 FROM evidence_findings
+        WHERE subject_kind = 'gitlab_mr' AND subject_id = ? AND fingerprint = ?
+        LIMIT 1
+      `,
+      )
+      .get(row.id, fingerprint)
+    if (!exists) throw new HttpError(404, '门禁证据发现不存在')
+    const status = String(body.status || '')
+    if (!['confirmed', 'dismissed', 'fixed', 'reopened'].includes(status)) {
+      throw new HttpError(400, '处置状态必须为 confirmed、dismissed、fixed 或 reopened')
+    }
+    const note = String(body.note || '').trim()
+    if (note.length > 1000) throw new HttpError(400, '处置说明不能超过 1000 字符')
+    if (status === 'dismissed' && !note) {
+      throw new HttpError(400, '驳回证据发现时必须填写理由')
+    }
+    transaction(db, () => {
+      upsertDisposition(db, {
+        subjectKind: 'gitlab_mr',
+        subjectId: row.id,
+        fingerprint,
+        status,
+        note,
+        actorId: ownerId,
+      })
+      audit(db, {
+        actorId: ownerId,
+        action: `gitlab.evidence.finding.${status}`,
+        entityType: 'gitlab_mr',
+        entityId: row.id,
+        detail: { fingerprint, note },
+      })
+    })
+    return getMrEvidence(ownerId, row.id)
+  }
+
   return {
     createConnection,
     updateConnection,
@@ -1853,6 +2002,9 @@ export function createGitLabService({ db, dataRoot, secretKey }) {
     analyzeMrRisk,
     refreshMrRepositories,
     decideMrRiskFinding,
+    getMrEvidence,
+    startMrEvidence,
+    decideMrEvidenceFinding,
     createDiscussion,
     replyDiscussion,
     resolveDiscussion,
