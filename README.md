@@ -3,8 +3,8 @@
 面向嵌入式团队的代码评审与质量证据平台：
 
 - 同步当前用户相关的真实 GitLab MR，查看 Diff/discussions，并向 GitLab 评论、回复、解决和批准。
-- 对 GitLab MR 做确定性风险分析：人工确认本地项目映射，只读读取 Git 提交上下文，产出高风险变更、评审问题和可处置发现。
-- 对本地 Git 项目执行构建、测试/覆盖率、SARIF 扫描、资源预算和内置静态门禁，并管理批准、追溯、豁免、产物与审计链。
+- 对 GitLab MR 做确定性风险分析，并由评审者手动运行统一门禁取证：证据绑定提交、映射、策略与规则版本，过期后只保留追溯。
+- 对本地 Git 项目执行构建、测试/覆盖率、SARIF 扫描、资源预算和内置静态门禁，共享 `GateTarget`、Evidence 记录与发现处置，并管理批准、追溯、豁免、产物与审计链。
 
 ## 文档
 
@@ -46,23 +46,31 @@ npm start
 
 常用环境变量：`PORT`、`HOST`、`STACKGATE_DATA_DIR`、`STACKGATE_DB`、`STACKGATE_SECRET_KEY`。Windows 启动脚本会应用系统代理和 `data/certs/` 中的内部 CA；完整配置、备份与排障见 [运行手册](docs/operations.md)。
 
-## 三条主流程
+## 主要流程
 
 ### GitLab MR
 
 1. 在“团队与资质”创建本地成员，由成员连接自己的 GitLab 账户和 Access Token。
 2. 同步“我创建”“请求我评审”“分配给我”的开放 MR；在已有上述关联 MR 的项目内，同时纳入 GitLab 标记当前用户可合并的开放 MR，并缓存原始 Diff、discussions、approvals、标签和流水线摘要。
 3. 在详情页进行风险分析、行级评论、回复、解决 discussion、总评、Approve/Unapprove。
-4. GitLab 始终负责合并和审批规则；平台不会自动合并或自动发布风险结论。
+4. 在风险页手动运行五类门禁证据；第一版不回写 GitLab。
+5. GitLab 始终负责合并和审批规则；平台不会自动合并或自动发布风险结论。
 
 ### GitLab MR 风险分析
 
 1. 系统给出本地项目映射建议，评审者人工确认；主仓库绑定 MR `head SHA`，关联仓库必须填写独立修订。
 2. 评审者点击“分析当前提交”；平台只读执行 Git 查询与确定性规则，不运行 AI，不执行构建/测试/扫描命令。
 3. 输出逻辑正确性、中断与并发、硬件契约、时间与资源、可靠性场景五个维度的代码信号，以及高风险文件、修改函数/符号、同仓引用、跨仓同名候选和人工确认问题。
-4. 发现可标记“确认需要关注”或填写理由后标为“无需处理”；处置不自动写回 GitLab。
+4. 发现可标记“确认需要关注”“无需处理”或“已修复”；修复后再次命中自动重开。处置不自动写回 GitLab。
 5. 分析主体绑定完整 MR Diff/基线、映射、规则设置、引擎版本和仓库提交状态；任一输入变化即过期。
 6. 页面提示本地仓库缺少 MR 提交时，管理员可点击“拉取提交并重新分析”，仅拉取已确认仓库的远端引用后重新分析。
+
+### GitLab MR 门禁取证
+
+1. 确认本地项目映射后，在风险页按类型手动运行内置静态、SARIF 扫描、构建、测试/覆盖率或资源预算。
+2. 服务端在主项目临时检出 MR `head SHA`，解析缓存的 MR Diff；运行前要求主仓库可读且提交存在，不自动 fetch。
+3. 证据记录命令、环境摘要、原始报告路径/SHA-256、产物 SHA-256、状态与目标上下文哈希；输入变化后显示过期。
+4. 未配置、运行中、失败、缺少报告、缺少指标、过期均不会算通过；处置保存到 StackGate，不写回 GitLab。
 
 ### 本地项目门禁
 
@@ -83,7 +91,7 @@ node --disable-warning=ExperimentalWarning scripts/verify-real-ui.mjs
 node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 ```
 
-- `test:server`：本地评审集成测试、模拟 GitLab 集成测试、风险分析单测。
+- `test:server`：本地评审集成、统一证据生命周期、模拟 GitLab 集成、风险分析单测。
 - `verify-real-ui.mjs`：真实临时数据库与生产静态前端，覆盖本地评审/门禁主流程。
 - `verify-gitlab-ui.mjs`：模拟 GitLab，覆盖队列、风险首屏/映射/分析/处置、Diff/讨论写回、批准和移动端。
 
@@ -92,7 +100,8 @@ node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 ## 当前边界
 
 - 单机/单进程 Node + SQLite；适合个人、内网团队试点或构建机，不是集群高可用方案。
-- GitLab MR 风险分析已使用本地仓库只读上下文，但尚未把 GitLab MR 接入通用 `GateTarget` 或自动运行本地门禁。
+- GitLab MR 已接入统一 `GateTarget` 与 Evidence，只支持人工触发；不自动同步/触发或写回 GitLab Commit Status。
+- 环境摘要尚不记录编译器/SDK/镜像指纹，也没有签名 attestation 或透明日志。
 - 不使用 AI 生成评审结论；不自动发 GitLab Commit Status、不自动评论风险结果、不自动批准或合并。
 - 尚未内置 GitLab Webhook/OAuth、Gitea、DOORS/禅道连接器和签名透明日志。
 - 本地门禁命令以服务账户权限运行，只允许可信管理员配置；对外部署需置于 HTTPS 反向代理或零信任入口后。

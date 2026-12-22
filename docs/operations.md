@@ -68,7 +68,7 @@ npm start
 2. 复制整个 `data/`，不要在服务运行时只复制主 DB 文件。
 3. 恢复时放回同一数据目录并确认运行账户权限。
 
-数据库迁移在 `initDatabase()` 启动时幂等执行。迁移风险分析表时会重建旧表、保留快照 ID/结果/处置，旧快照 subject 标记为 legacy，不会继续显示为当前有效。
+数据库迁移在 `initDatabase()` 启动时幂等执行。迁移风险分析表时会重建旧表、保留快照 ID/结果/处置，旧快照 subject 标记为 legacy，不会继续显示为当前有效。旧版门禁运行、发现、产物和豁免会复制到统一的 `gate_targets` / `evidence_runs` / `evidence_findings` / `evidence_artifacts` / `finding_dispositions`，旧表保留用于追溯；旧 GitLab 风险处置迁移后按主体与指纹继续生效，迁移后检查外键。
 
 ## 自动化验证
 
@@ -82,11 +82,12 @@ node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 `npm run test:server` 实际依次运行：
 
 1. `server/tests/integration.mjs`：临时 Git 仓库、GCC 构建/测试、覆盖率、SARIF、资源预算、豁免、产物、哈希审计、引用漂移。
-2. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
-3. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
-4. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
+2. `server/tests/evidence.mjs`：统一 `GateTarget`/Evidence 持久化、策略变化后过期与重跑、`missing_report`/`missing_metrics` 区分、原始报告 SHA-256、GitLab MR 手动取证与映射变化过期、修复后重开。
+3. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
+4. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
+5. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
 
-UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
+UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、五类门禁证据面板、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
 
 ## 常见问题
 
@@ -94,11 +95,13 @@ UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifact
 | --- | --- |
 | GitLab MR 未显示 | 当前用户必须是 author、reviewer、assignee，或与上述 MR 同项目且 MR 详情标记当前用户可合并；确认 Token scope、VPN/代理、同步记录 `discovered/synced/warnings` |
 | 风险页没有分析 | 先确认至少一个本地项目映射；主仓库固定 MR head SHA，关联仓库填写可解析的 SHA/分支/标签 |
+| 风险页门禁证据无法运行 | 确认已人工确认项目映射，且主项目本地仓库可读并包含 MR head 提交；取证不会自动 fetch，需管理员刷新仓库或外部安全拉取提交 |
 | 自动映射不正确 | 映射只是建议；核对项目 `origin`、MR 项目路径后人工调整顺序或项目 |
 | 分析显示过期 | Diff/基线、映射/修订、动态内存策略、规则版本或仓库提交可用状态发生变化；按提示重新分析 |
+| 证据显示过期 | 项目映射、仓库状态、MR 提交/基线/Diff、策略版本或门禁设置变化；旧证据只保留追溯，需要重新运行 |
 | 本地仓库缺少提交 | 风险页提示处由管理员点击“拉取提交并重新分析”（只 fetch 当前 MR 已确认仓库后再分析），或在外部安全拉取；风险分析本身只读，不会自动 fetch |
 | 关联仓库没有引用 | 确认填写的是该仓库自己的提交；跨仓命中只作为同名候选，不会冒充真实依赖 |
-| 门禁失败 | 查看 `gate_runs.output/details`、报告路径、超时、退出码、产物与策略阈值；未配置不会算通过 |
+| 门禁失败 | 查看证据运行的 `status`、`output/details`、原始报告路径与 SHA-256、超时、退出码、产物与策略阈值；`not_configured`/`missing_report`/`missing_metrics`/`stale` 都不会算通过 |
 | GitLab TLS 失败 | 检查代理、系统时间、证书链和 `data/certs/`；不要关闭 TLS 校验 |
 | UI 验证找不到浏览器 | 设置 `CHROME_PATH` 指向 Chrome/Edge 可执行文件 |
 

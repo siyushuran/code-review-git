@@ -17,7 +17,9 @@
 | `server/app.mjs` | 路由、认证、评审/策略/门禁/审计/洞察 API |
 | `server/db.mjs` | 建表、索引、数据迁移、默认策略、事务、审计哈希链 |
 | `server/git.mjs` | Git 子进程、引用解析、Diff、隔离临时检出 |
-| `server/gates.mjs` | 五类门禁执行、SARIF/覆盖率/资源解析、产物归档、发现 |
+| `server/evidence.mjs` | 目标上下文、策略版本、稳定指纹、发现/证据状态语义 |
+| `server/evidence-store.mjs` | `GateTarget`、证据运行、发现/产物/处置持久化与序列化 |
+| `server/gates.mjs` | 通用门禁执行、SARIF/覆盖率/资源解析、产物归档、发现 |
 | `server/gitlab.mjs` | GitLab 连接、同步、缓存、讨论/批准写回、映射与风险持久化 |
 | `server/gitlab-risk.mjs` | 确定性风险规则、仓库只读上下文、引用/提交历史、subject 指纹 |
 | `server/secrets.mjs` | AES-256-GCM 加密及本地密钥加载 |
@@ -53,7 +55,7 @@ MR + 已确认项目映射
        五维代码规则与发现归类
        + 只读 Git 文件/函数/引用/历史
   -> 单飞锁 + 写入前输入复核
-  -> gitlab_risk_analyses + dispositions
+  -> gitlab_risk_analyses + finding_dispositions
 ```
 
 风险分析不进入 `startGateRun`，不执行项目命令。关联仓库引用按名称匹配，只能作为候选，不能替代构建/依赖图。
@@ -62,18 +64,49 @@ MR + 已确认项目映射
 
 分析本身只读。页面提示本地仓库缺少 MR 提交时，管理员可显式点击“拉取提交并重新分析”：服务端只对当前 MR 已确认的本地仓库执行 `git fetch --all --prune`（远程镜像执行 `git fetch --prune origin ...`），随后重新分析当前提交；不修改工作区文件。
 
-### 3. 本地评审门禁
+### 3. 统一 GateTarget 与 Evidence
+
+```text
+本地评审或 GitLab MR + 人工确认映射
+  -> reviewTargetContext / gitlabTargetContext
+  -> gate_targets(context_hash)
+  -> evidence_runs(target_id, subject_kind, subject_id, gate_kind)
+  -> evidence_findings + evidence_artifacts
+  -> finding_dispositions(subject_kind, subject_id, fingerprint)
+```
+
+`review` 与 `gitlab_mr` 共用 `startGateExecution()` 和同一套五类门禁执行器。GitLab MR 取证只在主项目临时检出 `head SHA`，Diff 取自已缓存 MR；运行前要求主仓库可读且提交存在，不会为取证自动 fetch，也不会回写 GitLab。旧运行不删除，目标上下文变化即由读取层标为 `stale`。
+
+`evidence_runs` 记录 `producer`、`tool_version`、`command`、`environment_json`、`environment_digest`、`raw_report_path`、`raw_report_sha256`、`details_json`、开始/结束时间和状态。外部命令未上报工具版本时留空，不伪造版本；当前环境摘要覆盖运行时、平台、架构、命令、超时与隔离检出标识，尚不包含编译器/SDK/镜像指纹。
+
+### 4. 本地评审门禁
 
 ```text
 review(source_commit, merge_base)
   -> withCheckout(): 临时 clone + detach source commit
   -> build / test / scan / resource / static
-  -> findings + gate_runs + artifacts
+  -> evidence_runs + evidence_findings + evidence_artifacts
   -> 必需门禁、批准、清单、追溯、豁免
   -> 可合并 / 阻塞 / 待评审
 ```
 
-每次门禁在独立目录执行，退出后删除临时目录；结果绑定评审 ID 与该次运行。
+每次门禁在独立目录执行，退出后删除临时目录；结果绑定目标上下文、评审 ID 与该次运行。API 仍以评审视角返回门禁、发现和产物。
+
+## 统一门禁证据与新鲜度
+
+`GateTarget` 是不可变输入快照：
+
+- 本地评审：项目、源/目标提交、合并基、引用、策略版本、规范化门禁设置。
+- GitLab MR：主项目、已确认映射顺序与关联修订、MR head/start/merge-base/base、Diff 哈希、映射哈希、策略版本、项目设置、各仓库可读与提交存在状态。
+
+`context_hash` 是以上字段的稳定哈希。当前证据要求 `run -> target.context_hash` 等于当前计算值；否则读取层返回 `stale`，旧运行与产物、原始报告摘要仍保留用于追溯，但不会作为当前通过依据，也不会被计算为“可合并”。
+
+状态区分：`not_configured`（未配置命令/报告路径）、`running`、`passed`、`failed`、`missing_report`（配置的报告文件未找到）、`missing_metrics`（报告存在但必需指标缺失/无效）、`stale`（证据输入变化），以及聚合页的 `not_run`。`findings` 与产物保留原始运行 ID。
+
+发现处置按 `(subject_kind, subject_id, fingerprint)` 唯一，不随新快照丢失：
+
+- `confirmed`：需关注；`dismissed`：无需处理（必须填写理由）；`fixed`：已修复；`reopened`：已修复问题在新分析/取证中再次出现；`exempted`：本地裁决豁免（带到期时间，到期自动失效）。
+- 稳定指纹不包含行号，使用规则/文件/消息/出现序号；行移动不丢失处置。风险分析器版本 `2.3.0` 起使用该语义。
 
 ## 风险快照与新鲜度
 
@@ -115,6 +148,7 @@ review(source_commit, merge_base)
 | GitLab 连接 | `GET/POST /api/gitlab/connections`、`PUT/DELETE .../:id`、`POST .../:id/sync` |
 | GitLab MR | `GET /api/gitlab/mrs`、`GET/POST /api/gitlab/mrs/:id/...` 同步、评论、回复、解决、总评、批准 |
 | MR 风险 | `GET .../:id/risk`、`PUT .../:id/projects`、`POST .../:id/risk/analyze`、`POST .../:id/risk/refresh-repositories`（管理员）、`POST .../findings/:fingerprint/disposition` |
+| MR 门禁证据 | `GET /api/gitlab/mrs/:id/evidence`、`POST .../:id/evidence/:kind/run`、`POST .../:id/evidence/findings/:fingerprint/disposition` |
 
 ## 数据模型
 
@@ -126,18 +160,22 @@ review(source_commit, merge_base)
 | 项目与策略 | `projects`、`policies` |
 | 本地评审 | `reviews`、`review_reviewers`、`review_checklists`、`review_trace` |
 | 评审交互 | `comments`、`comment_replies`、`viewed_files` |
-| 门禁证据 | `findings`、`exemptions`、`gate_runs`、`artifacts` |
+| 统一门禁证据 | `gate_targets`、`evidence_runs`、`evidence_findings`、`evidence_artifacts` |
+| 发现处置 | `finding_dispositions` |
+| 旧版兼容表 | `findings`、`exemptions`、`gate_runs`、`artifacts`（启动时迁移到统一表，保留原 ID/内容） |
 | 审计 | `audit_log`（每条包含前序哈希与自身 SHA-256） |
 | GitLab 连接与缓存 | `gitlab_connections`、`gitlab_mrs`、`gitlab_diffs`、`gitlab_discussions` |
-| GitLab 风险 | `gitlab_mr_projects`、`gitlab_risk_analyses`、`gitlab_risk_dispositions` |
+| GitLab 风险 | `gitlab_mr_projects`、`gitlab_risk_analyses`（旧 `gitlab_risk_dispositions` 迁移到 `finding_dispositions`） |
 
 关键约束：
 
 - GitLab MR 唯一键：`(connection_id, project_id, iid)`。
 - 风险映射：每 MR/项目一行，保存 `is_primary`、顺序、锁定 `revision`、确认人与时间。
 - 风险快照：每 `(mr_id, subject_hash)` 一行，保存 `head_sha`、`diff_hash`、`mapping_hash`、`analyzer_version`、完整输入与结果 JSON。
-- 风险处置：`(analysis_id, fingerprint)` 一行，级联属于快照。
-- 旧版风险表迁移会保留原 ID、结果和处置，并把旧快照标成 legacy subject，读取时必然过期。
+- 风险处置：通过统一 `finding_dispositions` 按主体保存，风险快照结果中的 finding 读取时关联对应 fingerprint；旧处置在启动迁移后继续生效。
+- 统一目标：`(subject_kind, subject_id, context_hash)` 唯一；统一证据运行保留历史，不覆盖旧运行。
+- 统一发现：按 `(subject_kind, subject_id, fingerprint)` 关联处置；证据产物和发现可回溯到 `evidence_runs` 与 `gate_targets`。
+- 旧版门禁/风险表迁移保留原 ID、结果、处置和审计链，并检查外键；旧风险快照标为 legacy subject，读取时必然过期。
 
 ## 安全与信任边界
 
