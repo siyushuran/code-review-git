@@ -1,0 +1,148 @@
+# 架构与数据模型
+
+更新日期：2026-12-22
+
+## 运行形态
+
+- **前端**：React 19 + Vite，单页应用，入口 `src/main.tsx`，真实业务页面在 `src/real/`。
+- **服务端**：Node.js 24 内置 `node:http`，入口 `server/index.mjs`，由 `scripts/server.mjs` 托管 API 与 `dist/`。
+- **存储**：SQLite（`node:sqlite`，WAL），默认 `data/stackgate.db`；产物在 `data/artifacts/`，远程仓库镜像在 `data/repos/`。
+- **开发模式**：`scripts/dev.mjs` 同时启动 API `8787` 与 Vite `5173`。
+- **身份**：本地账户 + HttpOnly/SameSite=Strict 会话 Cookie；GitLab Token 只存服务端密文。
+
+## 代码地图
+
+| 路径 | 职责 |
+| --- | --- |
+| `server/app.mjs` | 路由、认证、评审/策略/门禁/审计/洞察 API |
+| `server/db.mjs` | 建表、索引、数据迁移、默认策略、事务、审计哈希链 |
+| `server/git.mjs` | Git 子进程、引用解析、Diff、隔离临时检出 |
+| `server/gates.mjs` | 五类门禁执行、SARIF/覆盖率/资源解析、产物归档、发现 |
+| `server/gitlab.mjs` | GitLab 连接、同步、缓存、讨论/批准写回、映射与风险持久化 |
+| `server/gitlab-risk.mjs` | 确定性风险规则、仓库只读上下文、引用/提交历史、subject 指纹 |
+| `server/secrets.mjs` | AES-256-GCM 加密及本地密钥加载 |
+| `src/real/` | 工作台、GitLab、项目/评审、团队、策略、审计、洞察页面 |
+| `server/tests/` | 服务集成、GitLab 模拟 API、风险分析单测 |
+| `scripts/verify-*-ui.mjs` | 真实浏览器端到端验证与截图 |
+
+## 核心数据流
+
+### 1. GitLab 同步与写回
+
+```text
+本地账户 Token
+  -> /api/v4/user 验证
+  -> encrypted token 存 gitlab_connections
+  -> reviewer_id / assigned_to_me / created_by_me 查询
+  -> 详情复核 author / reviewer / assignee / 可批准；关联项目内可合并
+  -> MR 详情 + diff_refs + approvals + discussions
+  -> SQLite 缓存
+  -> 评论/回复/解决/批准重新调用 GitLab API 并回写缓存
+```
+
+同步是手动触发；写回后重新同步对应 MR。平台不执行合并。
+
+### 2. GitLab MR 风险分析
+
+```text
+MR + 已确认项目映射
+  -> inspectRiskRepositories()
+       主仓库固定 MR head SHA；关联仓库验证人工修订
+  -> riskSubjectInput() + riskSubjectHash()
+  -> analyzeGitlabRisk()
+       五维代码规则与发现归类
+       + 只读 Git 文件/函数/引用/历史
+  -> 单飞锁 + 写入前输入复核
+  -> gitlab_risk_analyses + dispositions
+```
+
+风险分析不进入 `startGateRun`，不执行项目命令。关联仓库引用按名称匹配，只能作为候选，不能替代构建/依赖图。
+
+确定性分析统一归入五个代码评审维度：逻辑正确性、中断与并发、硬件契约、时间与资源、可靠性场景。每条 Diff 规则和文件上下文发现绑定一个主维度；结果返回五个维度的信号计数。分析不搜索或统计测试引用；`none` 只表示当前代码规则未产生信号，不代表该维度已经通过，也不能替代人工评审或台架验证。
+
+分析本身只读。页面提示本地仓库缺少 MR 提交时，管理员可显式点击“拉取提交并重新分析”：服务端只对当前 MR 已确认的本地仓库执行 `git fetch --all --prune`（远程镜像执行 `git fetch --prune origin ...`），随后重新分析当前提交；不修改工作区文件。
+
+### 3. 本地评审门禁
+
+```text
+review(source_commit, merge_base)
+  -> withCheckout(): 临时 clone + detach source commit
+  -> build / test / scan / resource / static
+  -> findings + gate_runs + artifacts
+  -> 必需门禁、批准、清单、追溯、豁免
+  -> 可合并 / 阻塞 / 待评审
+```
+
+每次门禁在独立目录执行，退出后删除临时目录；结果绑定评审 ID 与该次运行。
+
+## 风险快照与新鲜度
+
+`riskSubjectInput()` 当前包含：
+
+- `sourceCommit/baseSha/startSha/mergeBaseSha/targetBranch`
+- 完整规范化 Diff 的 `diffHash`
+- 已确认项目、顺序、位置和锁定修订的 `mappingHash`
+- 生效设置 `effectiveSettings`（当前只有动态内存策略）
+- 规则集、阈值与引擎版本 `analyzerVersion`
+- 每个仓库的配置修订、解析后提交、可读及提交可用状态
+
+`gitlab_risk_analyses` 以 `(mr_id, subject_hash)` 唯一：
+
+- 同 subject 再分析：更新结果与时间，保留人工处置。
+- 不同 subject：生成新快照，旧快照与旧处置保留但不作为当前结果。
+- 页面读取当前 subject 精确记录；没有时读取 `updated_at` 最新记录并标记 `fresh=false`。
+
+并发保护：
+
+- 单进程：同一 MR 正在分析时返回 409。
+- 多进程/竞态：写入事务内重新计算数据库侧输入，不一致即返回 409；外部 Git 状态在提交后变化会在读取时判为过期。
+
+主要实现位置：`server/gitlab-risk.mjs`、`server/gitlab.mjs`（`getMrRisk`、`analyzeMrRisk`、`decideMrRiskFinding`）。
+
+## API 分组
+
+所有路由由 `server/app.mjs` 注册，除公开健康/认证入口外要求登录。
+
+| 分组 | 主要路由 |
+| --- | --- |
+| 健康与认证 | `GET /api/health`、`/api/auth/status`；`POST /api/auth/setup`、`login`、`logout` |
+| 团队与策略 | `GET/POST/PUT /api/users...`、`GET /api/policies`、`PUT /api/policies/:level` |
+| 项目 | `GET/POST /api/projects`、`PUT /api/projects/:id`、`POST .../refresh`、`GET .../refs` |
+| 本地评审 | `GET/POST /api/reviews`、Diff、viewed、comments、replies、checklist、reviewers、decision |
+| 追溯与门禁 | `POST/DELETE /api/reviews/:id/trace...`、`POST /api/reviews/:id/gates/:kind/run` |
+| 豁免与产物 | `POST /api/reviews/:id/exemptions`、`GET /api/exemptions`、`GET /api/artifacts/:id/download` |
+| 审计与导出 | `GET /api/audit`、`GET /api/reviews/:id/audit`、`GET /api/metrics`、report、trace CSV |
+| GitLab 连接 | `GET/POST /api/gitlab/connections`、`PUT/DELETE .../:id`、`POST .../:id/sync` |
+| GitLab MR | `GET /api/gitlab/mrs`、`GET/POST /api/gitlab/mrs/:id/...` 同步、评论、回复、解决、总评、批准 |
+| MR 风险 | `GET .../:id/risk`、`PUT .../:id/projects`、`POST .../:id/risk/analyze`、`POST .../:id/risk/refresh-repositories`（管理员）、`POST .../findings/:fingerprint/disposition` |
+
+## 数据模型
+
+数据库初始化和迁移都在 `initDatabase()`；启动即执行幂等 DDL 与必要的表重建。
+
+| 领域 | 表 |
+| --- | --- |
+| 账户 | `users`、`sessions` |
+| 项目与策略 | `projects`、`policies` |
+| 本地评审 | `reviews`、`review_reviewers`、`review_checklists`、`review_trace` |
+| 评审交互 | `comments`、`comment_replies`、`viewed_files` |
+| 门禁证据 | `findings`、`exemptions`、`gate_runs`、`artifacts` |
+| 审计 | `audit_log`（每条包含前序哈希与自身 SHA-256） |
+| GitLab 连接与缓存 | `gitlab_connections`、`gitlab_mrs`、`gitlab_diffs`、`gitlab_discussions` |
+| GitLab 风险 | `gitlab_mr_projects`、`gitlab_risk_analyses`、`gitlab_risk_dispositions` |
+
+关键约束：
+
+- GitLab MR 唯一键：`(connection_id, project_id, iid)`。
+- 风险映射：每 MR/项目一行，保存 `is_primary`、顺序、锁定 `revision`、确认人与时间。
+- 风险快照：每 `(mr_id, subject_hash)` 一行，保存 `head_sha`、`diff_hash`、`mapping_hash`、`analyzer_version`、完整输入与结果 JSON。
+- 风险处置：`(analysis_id, fingerprint)` 一行，级联属于快照。
+- 旧版风险表迁移会保留原 ID、结果和处置，并把旧快照标成 legacy subject，读取时必然过期。
+
+## 安全与信任边界
+
+- 密码使用 `scrypt` 加盐；登录失败按用户名临时锁定。
+- Token 与外部保密值不返回浏览器；缺失 `STACKGATE_SECRET_KEY` 时使用 `data/.secret.key`。
+- API 输入做长度/类型检查；项目命令只允许管理员配置，但会以服务账户权限执行。
+- Git 风险上下文使用参数数组启动子进程，不拼接 shell 命令；分析只执行只读 Git 子命令，仅管理员显式触发的仓库刷新会执行 `git fetch`。
+- 所有关键变更写 `audit_log`；审计链能发现数据库内普通前后篡改，但不替代外部不可抵赖签名或透明日志。

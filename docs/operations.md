@@ -1,0 +1,110 @@
+# 运行与验证手册
+
+更新日期：2026-12-22
+
+## 环境
+
+- Node.js **24+**，使用内置 `node:sqlite`、原生 fetch 与独立测试脚本。
+- Git：本地门禁必须；GitLab 风险分析需要读取已确认的本地仓库。只做 GitLab 同步和写回时可不配置本地项目。
+- 构建、测试、SARIF、资源分析所需的编译器/工具由具体项目配置，平台不自动安装。
+- 浏览器：Chrome 或 Edge；端到端脚本使用 `playwright-core`。
+
+## 启动
+
+```powershell
+npm install
+npm run dev
+```
+
+- 前端：<http://127.0.0.1:5173/>
+- API：<http://127.0.0.1:8787/>
+- 健康检查：`Invoke-RestMethod http://127.0.0.1:8787/api/health`
+
+生产模式：
+
+```powershell
+npm run build
+npm start
+```
+
+`npm start` 由 Node 同时托管 API 与 `dist/`，默认从 `http://127.0.0.1:8787/` 访问。
+
+## 配置项
+
+| 变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PORT` | API/生产 HTTP 端口 | `8787` |
+| `STACKGATE_PORT` | `PORT` 未设置时的端口别名 | 未设置 |
+| `HOST` | 监听地址 | `127.0.0.1` |
+| `STACKGATE_DATA_DIR` | 数据库、密钥、产物、镜像根目录 | `./data` |
+| `STACKGATE_DB` | 单独覆盖 SQLite 文件路径 | `<data>/stackgate.db` |
+| `STACKGATE_SECRET_KEY` | 32 字节 Token 加密密钥，64 位 hex 或 base64 | 自动创建 `<data>/.secret.key` |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Node 代理；已有值优先，否则读取系统代理 | 继承环境/系统设置 |
+| `NODE_EXTRA_CA_CERTS` | 额外 CA bundle | 合并 `<data>/certs/*.pem|crt` |
+| `CHROME_PATH` | UI 验证用浏览器路径 | `C:\Program Files\Google\Chrome\Application\chrome.exe` |
+
+生产部署应显式提供 `STACKGATE_SECRET_KEY` 并单独备份；密钥丢失会导致已有 GitLab Token 无法解密。`PORT`、`HOST` 等由启动包装脚本传给 API。
+
+## 代理与内部 CA
+
+- Windows 下开发/生产启动脚本读取当前用户系统代理，并让 Node 使用系统证书路径。
+- 内部 GitLab 使用自签证书时，把 PEM 证书放入 `data/certs/`，保留 `.pem` 或 `.crt` 扩展名并重启服务。
+- 脚本会合并证书到 `data/certs/.stackgate-ca-bundle.pem` 并通过 `NODE_EXTRA_CA_CERTS` 传给子进程，不关闭 TLS 校验。
+- 已显式设置 `NODE_EXTRA_CA_CERTS` 时以外部配置为准。
+
+## 数据与备份
+
+`data/` 默认包含：
+
+- `stackgate.db` 及 WAL/SHM
+- `.secret.key`
+- `artifacts/` 门禁归档产物
+- `repos/` 远程 Git 裸镜像
+- `certs/` 内部 CA
+
+备份步骤：
+
+1. 停止 API 服务，确保 WAL 完成落盘。
+2. 复制整个 `data/`，不要在服务运行时只复制主 DB 文件。
+3. 恢复时放回同一数据目录并确认运行账户权限。
+
+数据库迁移在 `initDatabase()` 启动时幂等执行。迁移风险分析表时会重建旧表、保留快照 ID/结果/处置，旧快照 subject 标记为 legacy，不会继续显示为当前有效。
+
+## 自动化验证
+
+```powershell
+npm run build
+npm run test:server
+node --disable-warning=ExperimentalWarning scripts/verify-real-ui.mjs
+node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
+```
+
+`npm run test:server` 实际依次运行：
+
+1. `server/tests/integration.mjs`：临时 Git 仓库、GCC 构建/测试、覆盖率、SARIF、资源预算、豁免、产物、哈希审计、引用漂移。
+2. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
+3. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
+4. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
+
+UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
+
+## 常见问题
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| GitLab MR 未显示 | 当前用户必须是 author、reviewer、assignee，或与上述 MR 同项目且 MR 详情标记当前用户可合并；确认 Token scope、VPN/代理、同步记录 `discovered/synced/warnings` |
+| 风险页没有分析 | 先确认至少一个本地项目映射；主仓库固定 MR head SHA，关联仓库填写可解析的 SHA/分支/标签 |
+| 自动映射不正确 | 映射只是建议；核对项目 `origin`、MR 项目路径后人工调整顺序或项目 |
+| 分析显示过期 | Diff/基线、映射/修订、动态内存策略、规则版本或仓库提交可用状态发生变化；按提示重新分析 |
+| 本地仓库缺少提交 | 风险页提示处由管理员点击“拉取提交并重新分析”（只 fetch 当前 MR 已确认仓库后再分析），或在外部安全拉取；风险分析本身只读，不会自动 fetch |
+| 关联仓库没有引用 | 确认填写的是该仓库自己的提交；跨仓命中只作为同名候选，不会冒充真实依赖 |
+| 门禁失败 | 查看 `gate_runs.output/details`、报告路径、超时、退出码、产物与策略阈值；未配置不会算通过 |
+| GitLab TLS 失败 | 检查代理、系统时间、证书链和 `data/certs/`；不要关闭 TLS 校验 |
+| UI 验证找不到浏览器 | 设置 `CHROME_PATH` 指向 Chrome/Edge 可执行文件 |
+
+## 安全边界
+
+- 项目门禁命令由管理员配置并以服务账户权限运行；只给可信管理员项目配置权。
+- 不要把 8787 直接暴露到不可信网络；对外部署需放在受信任 HTTPS 反向代理/零信任入口后。
+- GitLab Token、本地密钥和数据目录按生产密钥管理；日志与截图不得泄露明文 Token。
+- 当前是单机/单进程 SQLite 设计；并发保护覆盖单服务与有限数据库乐观校验，不宣称多节点高可用。

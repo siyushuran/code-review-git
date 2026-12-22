@@ -1,0 +1,31 @@
+{
+  "name": "stackgate-embedded-review",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite",
+    "server": "node scripts/server.mjs",
+    "start": "node scripts/server.mjs",
+    "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
+    "preview": "vite preview",
+    "test:server": "node --disable-warning=ExperimentalWarning server/tests/integration.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk.mjs && node --disable-warning=ExperimentalWarning server/tests/gitlab-risk-refresh.mjs",
+    "test:gitlab": "node --disable-warning=ExperimentalWarning server/tests/gitlab.mjs"
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-sans": "^5.2.7",
+    "@fontsource/jetbrains-mono": "^5.2.7",
+    "lucide-react": "^0.468.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright-core": "^1.66.1",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.5"
+  }
+}

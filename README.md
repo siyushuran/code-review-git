@@ -1,0 +1,98 @@
+# 栈衡 StackGate
+
+面向嵌入式团队的代码评审与质量证据平台：
+
+- 同步当前用户相关的真实 GitLab MR，查看 Diff/discussions，并向 GitLab 评论、回复、解决和批准。
+- 对 GitLab MR 做确定性风险分析：人工确认本地项目映射，只读读取 Git 提交上下文，产出高风险变更、评审问题和可处置发现。
+- 对本地 Git 项目执行构建、测试/覆盖率、SARIF 扫描、资源预算和内置静态门禁，并管理批准、追溯、豁免、产物与审计链。
+
+## 文档
+
+- [文档索引](docs/README.md)
+- [产品功能清单](docs/product-features.md)
+- [架构与数据模型](docs/architecture.md)
+- [运行与验证手册](docs/operations.md)
+- [跨领域依据](docs/research/cross-domain-evidence.md)
+- [后续方向](docs/research/roadmap.md)
+
+## 环境
+
+- Node.js **24+**（使用内置 `node:sqlite`，本机验证版本 24.14.1）
+- Git：本地项目门禁需要；GitLab 风险分析读取已确认的本地仓库。只做 GitLab 同步/写回不要求本地项目。
+- 按项目安装交叉编译器、静态分析器、测试运行器等。
+- Chrome/Edge：运行端到端 UI 验证时使用。
+
+## 启动
+
+```powershell
+npm install
+npm run dev
+```
+
+- 前端：<http://127.0.0.1:5173/>
+- API：<http://127.0.0.1:8787/>
+- 健康检查：`http://127.0.0.1:8787/api/health`
+- 默认数据目录：`data/`，数据库为 `data/stackgate.db`
+
+生产模式：
+
+```powershell
+npm run build
+npm start
+# http://127.0.0.1:8787/
+```
+
+首次访问需要创建第一个管理员账户。作者不能批准或豁免本人评审，需创建其他具备相应角色和有效资质的成员。
+
+常用环境变量：`PORT`、`HOST`、`STACKGATE_DATA_DIR`、`STACKGATE_DB`、`STACKGATE_SECRET_KEY`。Windows 启动脚本会应用系统代理和 `data/certs/` 中的内部 CA；完整配置、备份与排障见 [运行手册](docs/operations.md)。
+
+## 三条主流程
+
+### GitLab MR
+
+1. 在“团队与资质”创建本地成员，由成员连接自己的 GitLab 账户和 Access Token。
+2. 同步“我创建”“请求我评审”“分配给我”的开放 MR；在已有上述关联 MR 的项目内，同时纳入 GitLab 标记当前用户可合并的开放 MR，并缓存原始 Diff、discussions、approvals、标签和流水线摘要。
+3. 在详情页进行风险分析、行级评论、回复、解决 discussion、总评、Approve/Unapprove。
+4. GitLab 始终负责合并和审批规则；平台不会自动合并或自动发布风险结论。
+
+### GitLab MR 风险分析
+
+1. 系统给出本地项目映射建议，评审者人工确认；主仓库绑定 MR `head SHA`，关联仓库必须填写独立修订。
+2. 评审者点击“分析当前提交”；平台只读执行 Git 查询与确定性规则，不运行 AI，不执行构建/测试/扫描命令。
+3. 输出逻辑正确性、中断与并发、硬件契约、时间与资源、可靠性场景五个维度的代码信号，以及高风险文件、修改函数/符号、同仓引用、跨仓同名候选和人工确认问题。
+4. 发现可标记“确认需要关注”或填写理由后标为“无需处理”；处置不自动写回 GitLab。
+5. 分析主体绑定完整 MR Diff/基线、映射、规则设置、引擎版本和仓库提交状态；任一输入变化即过期。
+6. 页面提示本地仓库缺少 MR 提交时，管理员可点击“拉取提交并重新分析”，仅拉取已确认仓库的远端引用后重新分析。
+
+### 本地项目门禁
+
+1. 管理员接入本地仓库路径或远程 Git 地址，配置构建、测试、扫描、资源与默认分支。
+2. 评审者创建源/目标引用并锁定提交；门禁在独立临时检出中手动运行。
+3. 平台解析退出码、SARIF、覆盖率、资源预算和产物哈希；未配置、未执行、失败、缺报告都不会算通过。
+4. 策略控制角色、人数、资质、覆盖率、追溯与 SLA；作者不能批准本人评审；豁免由另一名合规 FSE 批准并到期失效。
+5. 结果为“可合并”时平台也只给结论，不自动合并。
+
+完整状态、规则和当前边界见 [产品功能清单](docs/product-features.md)。
+
+## 验证
+
+```powershell
+npm run test:server
+npm run build
+node --disable-warning=ExperimentalWarning scripts/verify-real-ui.mjs
+node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
+```
+
+- `test:server`：本地评审集成测试、模拟 GitLab 集成测试、风险分析单测。
+- `verify-real-ui.mjs`：真实临时数据库与生产静态前端，覆盖本地评审/门禁主流程。
+- `verify-gitlab-ui.mjs`：模拟 GitLab，覆盖队列、风险首屏/映射/分析/处置、Diff/讨论写回、批准和移动端。
+
+测试运行细节、浏览器路径和排障步骤见 [运行与验证手册](docs/operations.md)。
+
+## 当前边界
+
+- 单机/单进程 Node + SQLite；适合个人、内网团队试点或构建机，不是集群高可用方案。
+- GitLab MR 风险分析已使用本地仓库只读上下文，但尚未把 GitLab MR 接入通用 `GateTarget` 或自动运行本地门禁。
+- 不使用 AI 生成评审结论；不自动发 GitLab Commit Status、不自动评论风险结果、不自动批准或合并。
+- 尚未内置 GitLab Webhook/OAuth、Gitea、DOORS/禅道连接器和签名透明日志。
+- 本地门禁命令以服务账户权限运行，只允许可信管理员配置；对外部署需置于 HTTPS 反向代理或零信任入口后。

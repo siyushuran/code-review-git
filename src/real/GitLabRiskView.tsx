@@ -1,0 +1,795 @@
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Circle,
+  FileCode2,
+  GitBranch,
+  Link2,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  X,
+} from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import type {
+  GitLabMr,
+  GitLabRiskContext,
+  GitLabRiskFinding,
+  GitLabRiskLevel,
+} from '../types'
+import { Button, EmptyState, LoadingBlock, Pill, cn, formatDateTime } from './ui'
+
+const RISK_LABEL: Record<GitLabRiskLevel, string> = {
+  high: '高风险',
+  medium: '需确认',
+  low: '低风险',
+}
+
+const RISK_TONE: Record<GitLabRiskLevel, 'red' | 'amber' | 'neutral'> = {
+  high: 'red',
+  medium: 'amber',
+  low: 'neutral',
+}
+
+const SEVERITY_LABEL: Record<GitLabRiskFinding['severity'], string> = {
+  high: '高风险',
+  medium: '需确认',
+  info: '提示',
+}
+
+const SEVERITY_TONE: Record<GitLabRiskFinding['severity'], 'red' | 'amber' | 'steel'> = {
+  high: 'red',
+  medium: 'amber',
+  info: 'steel',
+}
+
+const REFERENCE_LABEL: Record<string, string> = {
+  header: '头文件',
+  call: '调用点',
+  reference: '引用',
+}
+
+function sameOrder(left: number[], right: number[]) {
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+export default function GitLabRiskView({
+  mr,
+  risk,
+  loading,
+  busy,
+  onReload,
+  onConfirmProjects,
+  onAnalyze,
+  canRefreshRepositories,
+  onRefreshRepositories,
+  onDisposition,
+  onOpenInDiff,
+  onOpenProjects,
+}: {
+  mr: GitLabMr
+  risk: GitLabRiskContext | null
+  loading: boolean
+  busy: string
+  onReload: () => void
+  onConfirmProjects: (
+    projects: Array<{ projectId: number; revision: string }>,
+  ) => Promise<void>
+  onAnalyze: () => Promise<void>
+  canRefreshRepositories: boolean
+  onRefreshRepositories: () => Promise<void>
+  onDisposition: (
+    analysisId: number,
+    finding: GitLabRiskFinding,
+    status: 'confirmed' | 'dismissed',
+    note: string,
+  ) => Promise<void>
+  onOpenInDiff: (path: string) => void
+  onOpenProjects: () => void
+}) {
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [revisions, setRevisions] = useState<Record<number, string>>({})
+  const confirmedIds = risk?.mapping.projects.map((item) => item.projectId) ?? []
+  const confirmedRevisionSignature = (risk?.mapping.projects || [])
+    .map((item) => `${item.projectId}:${item.primary ? '' : item.revision}`)
+    .join('|')
+  const recommendedIds = useMemo(
+    () =>
+      (risk?.suggestions || [])
+        .filter((item) => item.recommended)
+        .sort((left, right) => right.score - left.score || left.projectId - right.projectId)
+        .map((item) => item.projectId),
+    [risk?.suggestions],
+  )
+
+  useEffect(() => {
+    if (!risk) return
+    setSelectedIds(
+      risk.mapping.confirmed ? confirmedIds : recommendedIds,
+    )
+    setRevisions(
+      Object.fromEntries(
+        risk.mapping.projects.map((item) => [
+          item.projectId,
+          item.primary ? '' : item.revision,
+        ]),
+      ),
+    )
+  }, [
+    risk?.mrId,
+    risk?.currentHeadSha,
+    risk?.mapping.confirmed,
+    confirmedIds.join(','),
+    confirmedRevisionSignature,
+    recommendedIds.join(','),
+  ])
+
+  if (loading && !risk) {
+    return <LoadingBlock label="正在读取本地项目映射与风险分析…" />
+  }
+  if (!risk) {
+    return (
+      <EmptyState
+        icon={AlertTriangle}
+        title="无法读取风险分析"
+        description="请重新加载，或确认当前 GitLab 连接仍然有效。"
+        action={
+          <Button variant="secondary" icon={RefreshCw} onClick={onReload}>
+            重新加载
+          </Button>
+        }
+      />
+    )
+  }
+
+  const secondaryMissingRevision = selectedIds
+    .slice(1)
+    .some((projectId) => !String(revisions[projectId] || '').trim())
+  const submittedRevisionSignature = selectedIds
+    .map((projectId, index) =>
+      `${projectId}:${index === 0 ? '' : String(revisions[projectId] || '').trim()}`,
+    )
+    .join('|')
+  const mappingDirty =
+    !risk.mapping.confirmed ||
+    !sameOrder(selectedIds, confirmedIds) ||
+    submittedRevisionSignature !== confirmedRevisionSignature
+  const analysis = risk.analysis
+  const analysisCurrent = Boolean(analysis?.fresh && analysis.headSha === mr.headSha)
+  const running = busy === 'risk-analyze'
+  const savingMapping = busy === 'risk-mapping'
+  const refreshingRepositories = busy === 'risk-refresh-repositories'
+  const missingRepositories =
+    analysis?.repositories.filter((item) => !item.commitPresent) ?? []
+
+  const toggleProject = (projectId: number) => {
+    setSelectedIds((current) =>
+      current.includes(projectId)
+        ? current.filter((item) => item !== projectId)
+        : [...current, projectId],
+    )
+  }
+
+  return (
+    <div className="gitlab-risk-layout">
+      <main className="gitlab-risk-main">
+        {analysis && (
+          <>
+            {!analysisCurrent && (
+              <div className="gitlab-risk-stale" role="alert">
+                <AlertTriangle size={16} />
+                <div>
+                  <strong>这份风险分析已经过期</strong>
+                  <span>
+                    {analysis.staleReason ||
+                      `分析绑定 ${analysis.headSha.slice(0, 10)}，当前 MR 为 ${mr.headSha.slice(0, 10)}`}
+                    。历史发现只供对照，不能作为当前提交的评审结论。
+                  </span>
+                </div>
+              </div>
+            )}
+            <section className="surface gitlab-risk-summary">
+              <header className="gitlab-risk-section-head">
+                <div>
+                  <span className="eyebrow">DETERMINISTIC CHANGE DOSSIER</span>
+                  <h2>{analysisCurrent ? '当前提交的高风险变更' : '上一次风险分析'}</h2>
+                  <p>
+                    绑定 <code>{analysis.headSha.slice(0, 12)}</code> · 分析于{' '}
+                    {formatDateTime(analysis.analyzedAt)} · 仅使用 Diff 与本地 Git 只读上下文，未执行构建、测试或 AI。
+                  </p>
+                </div>
+                <Pill tone={analysisCurrent ? 'teal' : 'neutral'}>
+                  {analysisCurrent ? '与当前提交一致' : '已过期'}
+                </Pill>
+              </header>
+              <div className="gitlab-risk-metrics">
+                <div>
+                  <span>风险文件</span>
+                  <strong>{analysis.summary.highRiskFiles + analysis.summary.mediumRiskFiles}</strong>
+                  <small>
+                    高 {analysis.summary.highRiskFiles} · 需确认 {analysis.summary.mediumRiskFiles}
+                  </small>
+                </div>
+                <div>
+                  <span>风险发现</span>
+                  <strong>{analysis.summary.highFindings}</strong>
+                  <small>
+                    高 {analysis.summary.highFindings} · 需确认 {analysis.summary.mediumFindings}
+                  </small>
+                </div>
+                <div>
+                  <span>修改函数</span>
+                  <strong>{analysis.summary.changedFunctions}</strong>
+                  <small>
+                    成功读取 {analysis.summary.contextFiles}/{analysis.summary.contextAttempts} 个尝试文件
+                  </small>
+                </div>
+                <div>
+                  <span>跨文件影响</span>
+                  <strong>{analysis.summary.crossFileReferences}</strong>
+                  <small>同仓代码引用文件</small>
+                </div>
+              </div>
+              {analysis.dimensions && analysis.dimensions.length > 0 && (
+                <div className="gitlab-risk-dimensions">
+                  <div className="gitlab-risk-dimensions-head">
+                    <strong>嵌入式五维检查</strong>
+                    <span>未命中仅表示确定性规则没有产生信号，不代表该维度已经通过。</span>
+                  </div>
+                  <div className="gitlab-risk-dimension-grid">
+                    {analysis.dimensions.map((dimension) => (
+                      <div
+                        className={`gitlab-risk-dimension signal-${dimension.status}`}
+                        key={dimension.id}
+                        title={dimension.scope}
+                      >
+                        <span>{dimension.label}</span>
+                        <strong>
+                          {dimension.findingCount > 0
+                            ? `${dimension.findingCount} 项信号`
+                            : '未命中规则'}
+                        </strong>
+                        <small>
+                          {dimension.highFindings > 0
+                            ? `高风险 ${dimension.highFindings} · 需确认 ${dimension.mediumFindings}`
+                            : dimension.mediumFindings > 0
+                              ? `需确认 ${dimension.mediumFindings}`
+                              : dimension.infoFindings > 0
+                                ? `提示 ${dimension.infoFindings}`
+                                : '无确定性信号'}
+                        </small>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {missingRepositories.length > 0 && (
+                <div className="gitlab-risk-coverage">
+                  {missingRepositories.map((item) => (
+                    <span key={item.id}>
+                      <AlertTriangle size={13} />
+                      <strong>{item.name}</strong>：{item.message}
+                    </span>
+                  ))}
+                  {canRefreshRepositories && (
+                    <div className="gitlab-risk-coverage-actions">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={RefreshCw}
+                        loading={refreshingRepositories}
+                        disabled={Boolean(busy) && !refreshingRepositories}
+                        onClick={() => void onRefreshRepositories()}
+                        title="对已确认的本地仓库执行 git fetch，然后重新分析当前提交"
+                      >
+                        拉取提交并重新分析
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="surface gitlab-risk-findings">
+              <header className="gitlab-risk-section-head compact">
+                <div>
+                  <span className="eyebrow">REVIEW FOCUS</span>
+                  <h2>优先确认这些问题</h2>
+                </div>
+                <span className="gitlab-risk-count">{analysis.topFindings.length} 项</span>
+              </header>
+              {analysis.topFindings.length === 0 ? (
+                <div className="gitlab-risk-clear">
+                  <CheckCircle2 size={20} />
+                  <div>
+                    <strong>确定性规则没有发现风险信号</strong>
+                    <span>这不等同于代码已通过评审；设计、语义和未识别模式仍需人工判断。</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="gitlab-risk-finding-list">
+                  {analysis.topFindings.map((finding) => (
+                    <RiskFindingCard
+                      key={`top:${finding.fingerprint}`}
+                      finding={finding}
+                      current={analysisCurrent}
+                      busy={busy}
+                      onOpen={() => onOpenInDiff(finding.filePath)}
+                      onDisposition={(status, note) =>
+                        onDisposition(analysis.id, finding, status, note)
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="surface gitlab-risk-files">
+              <header className="gitlab-risk-section-head compact">
+                <div>
+                  <span className="eyebrow">FILE DOSSIERS</span>
+                  <h2>逐文件风险档案</h2>
+                </div>
+              </header>
+              <div className="gitlab-risk-file-list">
+                {analysis.files.map((file) => (
+                  <details
+                    className={cn('gitlab-risk-file', `risk-${file.riskLevel}`)}
+                    key={file.path}
+                    open={file.riskLevel === 'high'}
+                  >
+                    <summary>
+                      <span className="risk-file-caret">
+                        <GitBranch size={14} />
+                      </span>
+                      <div className="risk-file-main">
+                        <strong>{file.path}</strong>
+                        <span>
+                          {file.category} · +{file.additions}/−{file.deletions}
+                          {file.contextRepository ? ` · 上下文来自 ${file.contextRepository.name}` : ''}
+                        </span>
+                      </div>
+                      <span className="risk-file-stats">
+                          {file.referenceSummary.files} 个同仓引用文件
+                          {file.referenceSummary.candidates > 0
+                            ? ` · ${file.referenceSummary.candidates} 个跨仓同名候选`
+                            : ''}
+                        {file.churn ? ` · ${file.churn.commits} 次近期提交` : ''}
+                      </span>
+                      <Pill tone={RISK_TONE[file.riskLevel]}>{RISK_LABEL[file.riskLevel]}</Pill>
+                    </summary>
+                    <div className="gitlab-risk-file-body">
+                      {file.contextError && (
+                        <div className="gitlab-risk-inline-note">
+                          <AlertTriangle size={14} />
+                          {file.contextError}
+                        </div>
+                      )}
+                      <div className="gitlab-risk-dossier-grid">
+                        <div>
+                          <span>修改函数</span>
+                          {file.changedFunctions.length > 0 ? (
+                            <div className="risk-chip-list">
+                              {file.changedFunctions.map((item) => (
+                                <code key={`${item.name}:${item.startLine}`}>
+                                  {item.name} · L{item.startLine}–{item.endLine}
+                                </code>
+                              ))}
+                            </div>
+                          ) : (
+                            <small>未解析到函数定义上下文</small>
+                          )}
+                        </div>
+                        <div>
+                          <span>修改符号</span>
+                          {file.changedSymbols.length > 0 ? (
+                            <div className="risk-chip-list">
+                              {file.changedSymbols.slice(0, 10).map((item) => (
+                                <code key={`${item.kind}:${item.name}`}>
+                                  {item.kind} · {item.name}
+                                </code>
+                              ))}
+                            </div>
+                          ) : (
+                            <small>新增/删除行未声明宏、类型或常量</small>
+                          )}
+                        </div>
+                      </div>
+                      {file.findings.length > 0 && (
+                        <div className="gitlab-risk-file-findings">
+                          {file.findings.map((finding) => (
+                            <RiskFindingCard
+                              key={`${file.path}:${finding.fingerprint}`}
+                              finding={finding}
+                              current={analysisCurrent}
+                              busy={busy}
+                              compact
+                              onOpen={() => onOpenInDiff(finding.filePath)}
+                              onDisposition={(status, note) =>
+                                onDisposition(analysis.id, finding, status, note)
+                              }
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {file.references.length > 0 && (
+                        <div className="gitlab-risk-references">
+                            <h4>同仓引用与跨仓同名候选</h4>
+                          <div className="gitlab-risk-reference-list">
+                            {file.references.slice(0, 12).map((reference) => (
+                              <button
+                                key={`${reference.repositoryId}:${reference.filePath}:${reference.line}:${reference.symbol}`}
+                                type="button"
+                                onClick={() => onOpenInDiff(file.path)}
+                                title={reference.snippet}
+                              >
+                                <span>
+                                  {reference.relation === 'cross-repository-name-match'
+                                    ? '同名候选'
+                                    : REFERENCE_LABEL[reference.kind] || '引用'}
+                                </span>
+                                <code>
+                                  {reference.repositoryName} · {reference.filePath}:{reference.line}
+                                </code>
+                                <small>{reference.symbol}</small>
+                              </button>
+                            ))}
+                          </div>
+                          {file.references.length > 12 && (
+                            <small>仅显示前 12 条，共检索到 {file.references.length} 条引用。</small>
+                          )}
+                        </div>
+                      )}
+                      {file.churn && file.churn.recentSubjects.length > 0 && (
+                        <div className="gitlab-risk-churn">
+                          <h4>
+                            近期修改
+                            <span>
+                              {file.churn.commits} 次提交 · {file.churn.fixLikeCommits} 次疑似修复
+                            </span>
+                          </h4>
+                          <ul>
+                            {file.churn.recentSubjects.slice(0, 3).map((subject) => (
+                              <li key={subject}>{subject}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+
+        {!analysis && (
+          <section className="surface gitlab-risk-onboarding">
+            <EmptyState
+              icon={Search}
+              title="还没有当前提交的风险分析"
+              description="先在本页确认 MR 对应的本地项目，再由评审者手动分析当前提交。同步 MR 不会自动扫描仓库。"
+              action={
+                risk.suggestions.length === 0 ? (
+                  <Button variant="primary" icon={Link2} onClick={onOpenProjects}>
+                    先接入本地 Git 项目
+                  </Button>
+                ) : undefined
+              }
+            />
+          </section>
+        )}
+      </main>
+
+      <aside className="gitlab-risk-side">
+        <section className="surface gitlab-risk-mapping">
+          <header className="gitlab-risk-section-head compact">
+            <div>
+              <span className="eyebrow">LOCAL PROJECTS</span>
+              <h2>本地项目映射</h2>
+              <p>系统自动给出建议，只有人工确认后才会读取对应仓库。</p>
+            </div>
+            <Pill tone={risk.mapping.confirmed && !mappingDirty ? 'green' : 'amber'}>
+              {risk.mapping.confirmed && !mappingDirty ? '已确认' : '待确认'}
+            </Pill>
+          </header>
+
+          {risk.suggestions.length === 0 ? (
+            <div className="gitlab-risk-mapping-empty">
+              <strong>平台里还没有本地项目</strong>
+              <span>先在“项目与门禁”接入至少一个 Git 仓库，再回到这里确认映射。</span>
+              <Button variant="secondary" icon={Link2} onClick={onOpenProjects}>
+                前往项目与门禁
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div className="gitlab-risk-project-list">
+                {risk.suggestions.map((item) => {
+                  const checked = selectedIds.includes(item.projectId)
+                  const position = selectedIds.indexOf(item.projectId)
+                  return (
+                    <div
+                      className={cn(
+                        'gitlab-risk-project',
+                        checked && 'selected',
+                        item.recommended && 'recommended',
+                      )}
+                      key={item.projectId}
+                    >
+                      <input
+                        id={`risk-project-${item.projectId}`}
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleProject(item.projectId)}
+                      />
+                      <label
+                        className="risk-project-toggle"
+                        htmlFor={`risk-project-${item.projectId}`}
+                      >
+                        <span className="risk-project-check">
+                          {checked ? <Check size={13} /> : <Circle size={13} />}
+                        </span>
+                        <div className="risk-project-copy">
+                          <strong>
+                            {item.name}
+                            {checked && (
+                              <small>
+                                {position === 0 ? '主仓库' : `关联仓库 ${position}`}
+                              </small>
+                            )}
+                          </strong>
+                          <span>
+                            {item.domain} · {item.defaultBranch}
+                          </span>
+                          <code title={item.location}>{item.location}</code>
+                          {item.reasons.length > 0 && (
+                            <em>{item.reasons.join('；')}</em>
+                          )}
+                        </div>
+                        {item.recommended && <Pill tone="teal">自动建议</Pill>}
+                      </label>
+                      {checked && position === 0 && (
+                        <div className="risk-project-revision fixed">
+                          <span>主仓库修订</span>
+                          <code title={mr.headSha}>{mr.headSha || '等待 MR SHA'}</code>
+                        </div>
+                      )}
+                      {checked && position > 0 && (
+                        <label className="risk-project-revision">
+                          <span>关联仓库修订</span>
+                          <input
+                            value={revisions[item.projectId] || ''}
+                            onChange={(event) =>
+                              setRevisions((current) => ({
+                                ...current,
+                                [item.projectId]: event.target.value,
+                              }))
+                            }
+                            placeholder="提交 SHA 或本地可解析分支/标签"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+              <small className="gitlab-risk-order-note">
+                第一项作为主仓库；取消后重新勾选可调整主仓库与关联仓库顺序。
+              </small>
+              <div className="gitlab-risk-side-actions">
+                <Button
+                  variant="secondary"
+                  icon={CheckCircle2}
+                  loading={savingMapping}
+                  disabled={
+                    (selectedIds.length === 0 && !risk.mapping.confirmed) ||
+                    secondaryMissingRevision ||
+                    refreshingRepositories
+                  }
+                  onClick={() =>
+                    void onConfirmProjects(
+                      selectedIds.map((projectId, index) => ({
+                        projectId,
+                        revision:
+                          index === 0
+                            ? ''
+                            : String(revisions[projectId] || '').trim(),
+                      })),
+                    )
+                  }
+                >
+                  {selectedIds.length === 0
+                    ? risk.mapping.confirmed
+                      ? '清除已确认映射'
+                      : '请选择项目映射'
+                    : `确认 ${selectedIds.length} 个项目映射`}
+                </Button>
+                <Button
+                  variant="primary"
+                  icon={Search}
+                  loading={running}
+                  disabled={
+                    selectedIds.length === 0 ||
+                    mappingDirty ||
+                    secondaryMissingRevision ||
+                    busy === 'risk-mapping' ||
+                    refreshingRepositories
+                  }
+                  onClick={() => void onAnalyze()}
+                >
+                  {analysis ? '重新分析当前提交' : '分析当前提交'}
+                </Button>
+              </div>
+              {mappingDirty && (
+                <div className="gitlab-risk-mapping-hint">
+                  <AlertTriangle size={13} />
+                  {selectedIds.length === 0
+                    ? '请选择 MR 对应的本地项目；第一项作为主仓库，其余作为关联仓库。'
+                    : secondaryMissingRevision
+                      ? '关联仓库必须填写提交 SHA 或本地可解析引用，第一项主仓库固定使用 MR head SHA。'
+                      : '先确认当前映射，才能读取本地仓库上下文。'}
+                </div>
+              )}
+              {risk.mapping.projects.length > 0 && (
+                <div className="gitlab-risk-confirmed">
+                  <ShieldCheck size={14} />
+                  <span>
+                    {risk.mapping.projects[0]?.confirmedByName || '评审者'} 于{' '}
+                    {formatDateTime(risk.mapping.projects[0]?.confirmedAt)} 确认
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </aside>
+    </div>
+  )
+}
+
+function RiskFindingCard({
+  finding,
+  current,
+  busy,
+  compact = false,
+  onOpen,
+  onDisposition,
+}: {
+  finding: GitLabRiskFinding
+  current: boolean
+  busy: string
+  compact?: boolean
+  onOpen: () => void
+  onDisposition: (status: 'confirmed' | 'dismissed', note: string) => Promise<void>
+}) {
+  const [mode, setMode] = useState<'view' | 'actions' | 'dismiss'>(
+    finding.disposition ? 'view' : 'actions',
+  )
+  const [note, setNote] = useState(finding.disposition?.note || '')
+
+  useEffect(() => {
+    if (finding.disposition) {
+      setMode('view')
+      setNote(finding.disposition.note || '')
+    } else {
+      setMode('actions')
+    }
+  }, [finding.disposition?.status, finding.disposition?.decidedAt, finding.fingerprint])
+
+  const deciding = busy === `risk-disposition:${finding.fingerprint}`
+  return (
+    <article
+      className={cn(
+        'gitlab-risk-finding',
+        `severity-${finding.severity}`,
+        compact && 'compact',
+        finding.disposition && `disposition-${finding.disposition.status}`,
+      )}
+    >
+      <div className="gitlab-risk-finding-head">
+        <span className="risk-finding-severity">
+          {finding.severity === 'info' ? <Circle size={13} /> : <AlertTriangle size={13} />}
+        </span>
+        <div>
+          <div className="risk-finding-title">
+            <strong>{finding.title}</strong>
+            <Pill tone={SEVERITY_TONE[finding.severity]}>
+              {SEVERITY_LABEL[finding.severity]}
+            </Pill>
+            <span className="risk-finding-dimension">
+              {finding.dimensionLabel || finding.category}
+            </span>
+            <span>{finding.confidence}</span>
+          </div>
+          <button type="button" className="risk-finding-location" onClick={onOpen}>
+            <FileCode2 size={12} />
+            {finding.filePath}:{finding.line}
+          </button>
+        </div>
+      </div>
+      <p>{finding.message}</p>
+      <div className="gitlab-risk-question">
+        <strong>建议核对</strong>
+        <span>{finding.reviewQuestion}</span>
+      </div>
+      {finding.disposition && mode === 'view' && (
+        <div className={`risk-disposition ${finding.disposition.status}`}>
+          {finding.disposition.status === 'confirmed' ? (
+            <CheckCircle2 size={14} />
+          ) : (
+            <X size={14} />
+          )}
+          <div>
+            <strong>
+              {finding.disposition.status === 'confirmed' ? '已确认存在风险' : '已记录为无需处理'}
+            </strong>
+            <span>
+              {finding.disposition.decidedByName || '评审者'} ·{' '}
+              {formatDateTime(finding.disposition.decidedAt)}
+              {finding.disposition.note ? ` · ${finding.disposition.note}` : ''}
+            </span>
+          </div>
+          {current && (
+            <button type="button" onClick={() => setMode('actions')}>
+              修改处置
+            </button>
+          )}
+        </div>
+      )}
+      {current && mode === 'actions' && (
+        <div className="gitlab-risk-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={deciding}
+            onClick={() => void onDisposition('confirmed', note)}
+          >
+            确认需要关注
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={deciding}
+            onClick={() => setMode('dismiss')}
+          >
+            记录为无需处理
+          </Button>
+        </div>
+      )}
+      {current && mode === 'dismiss' && (
+        <div className="gitlab-risk-dismiss">
+          <textarea
+            rows={2}
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            placeholder="说明为什么该风险不适用，例如已由上层不变量保证缓冲区长度"
+            aria-label={`驳回 ${finding.ruleId} 的理由`}
+          />
+          <div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setNote(finding.disposition?.note || '')
+                setMode('actions')
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={deciding}
+              disabled={!note.trim()}
+              onClick={() => void onDisposition('dismissed', note.trim())}
+            >
+              保存无需处理
+            </Button>
+          </div>
+        </div>
+      )}
+    </article>
+  )
+}
