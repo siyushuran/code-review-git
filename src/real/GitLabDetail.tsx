@@ -134,6 +134,17 @@ export default function GitLabDetail({
     if (tab === 'risk') void loadRisk(Boolean(risk))
   }, [tab, mrId, loadRisk])
 
+  const evidenceRunning = Boolean(
+    risk?.evidence?.kinds?.some((item) => item.status === 'running'),
+  )
+  useEffect(() => {
+    if (tab !== 'risk' || !evidenceRunning) return
+    const timer = window.setInterval(() => {
+      void loadRisk(true)
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [tab, evidenceRunning, loadRisk])
+
   useEffect(() => {
     if (!mr) return
     if (!mr.diff.files.some((file) => file.path === selectedPath)) {
@@ -273,7 +284,7 @@ export default function GitLabDetail({
   const disposeFinding = async (
     analysisId: number,
     finding: GitLabRiskFinding,
-    status: 'confirmed' | 'dismissed',
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
     note: string,
   ) => {
     setBusy(`risk-disposition:${finding.fingerprint}`)
@@ -287,9 +298,59 @@ export default function GitLabDetail({
         },
       )
       setRisk(data)
-      notify(status === 'confirmed' ? '已记录为需要关注' : '已记录为无需处理')
+      notify(
+        status === 'confirmed'
+          ? '已记录为需要关注'
+          : status === 'dismissed'
+            ? '已记录为无需处理'
+            : status === 'fixed'
+              ? '已标记为修复'
+              : '已重新打开处置',
+      )
     } catch (dispositionError) {
       const message = errorMessage(dispositionError)
+      setActionError(message)
+      notify(message, 'danger')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const runEvidence = async (kind: string) => {
+    setBusy(`evidence:${kind}`)
+    setActionError('')
+    try {
+      const data = await api<{ evidence: GitLabRiskContext['evidence'] }>(
+        `/api/gitlab/mrs/${mrId}/evidence/${kind}/run`,
+        { method: 'POST' },
+      )
+      setRisk((current) => (current ? { ...current, evidence: data.evidence } : current))
+      notify('门禁证据已开始执行；完成后自动刷新结果')
+    } catch (evidenceError) {
+      const message = errorMessage(evidenceError)
+      setActionError(message)
+      notify(message, 'danger')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const disposeEvidenceFinding = async (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => {
+    setBusy(`evidence-disposition:${fingerprint}`)
+    setActionError('')
+    try {
+      const data = await api<{ evidence: GitLabRiskContext['evidence'] }>(
+        `/api/gitlab/mrs/${mrId}/evidence/findings/${fingerprint}/disposition`,
+        { method: 'POST', json: { status, note } },
+      )
+      setRisk((current) => (current ? { ...current, evidence: data.evidence } : current))
+      notify('已保存门禁发现的处置')
+    } catch (evidenceError) {
+      const message = errorMessage(evidenceError)
       setActionError(message)
       notify(message, 'danger')
     } finally {
@@ -548,6 +609,8 @@ export default function GitLabDetail({
           canRefreshRepositories={currentUser.isAdmin}
           onRefreshRepositories={refreshRiskRepositories}
           onDisposition={disposeFinding}
+          onRunEvidence={runEvidence}
+          onEvidenceDisposition={disposeEvidenceFinding}
           onOpenInDiff={(path) => {
             setSelectedPath(path)
             setTab('diff')

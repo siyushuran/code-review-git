@@ -200,6 +200,10 @@ export function GateStatusPill({ status }: { status: string }) {
     failed: { tone: 'red', label: '失败' },
     running: { tone: 'steel', label: '运行中' },
     not_configured: { tone: 'amber', label: '未配置' },
+    not_run: { tone: 'neutral', label: '未运行' },
+    missing_report: { tone: 'amber', label: '缺少报告' },
+    missing_metrics: { tone: 'amber', label: '缺少指标' },
+    stale: { tone: 'amber', label: '证据过期' },
   }
   const item = map[status] || { tone: 'neutral' as const, label: status }
   return <Pill tone={item.tone}>{item.label}</Pill>

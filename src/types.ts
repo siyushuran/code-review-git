@@ -133,11 +133,11 @@ export interface Finding {
   fingerprint: string
   exempted: boolean
   exemption: {
-    id: number
     reason: string
     expiresAt: string
     approverId: number
   } | null
+  disposition?: GitLabRiskDisposition | null
 }
 
 export interface GateArtifact {
@@ -156,17 +156,38 @@ export interface GateRun {
   id: number
   kind: string
   label: string
-  status: 'running' | 'passed' | 'failed' | 'not_configured'
+  status:
+    | 'running'
+    | 'passed'
+    | 'failed'
+    | 'not_configured'
+    | 'missing_report'
+    | 'missing_metrics'
+    | 'stale'
   recordedStatus: string
+  fresh?: boolean
+  targetId?: number
+  targetContextHash?: string
   summary: string
   output: string
   details: Record<string, unknown>
+  producer?: string
+  toolVersion?: string
+  command?: string
+  environmentDigest?: string
+  rawReportPath?: string
+  rawReportSha256?: string
+  sourceCommit?: string
+  baseCommit?: string
+  policyLevel?: string
+  policyVersion?: string
   invokedBy: number | null
   startedAt: string
   finishedAt: string | null
   durationMs: number | null
   required: boolean
   artifacts: GateArtifact[]
+  findings?: Finding[]
 }
 
 export interface GateKind {
@@ -482,10 +503,14 @@ export interface GitLabMr extends GitLabMrSummary {
 }
 
 export interface GitLabRiskDisposition {
-  status: 'confirmed' | 'dismissed'
+  status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened' | 'exempted'
+  effectiveStatus?: string
   note: string
   decidedAt: string
+  decidedBy?: number | null
   decidedByName: string
+  expiresAt?: string | null
+  expired?: boolean
 }
 
 export type GitLabRiskLevel = 'high' | 'medium' | 'low'
@@ -640,6 +665,67 @@ export interface GitLabRiskContext {
   }
   suggestions: GitLabProjectSuggestion[]
   analysis: GitLabRiskAnalysis | null
+  evidence: GitLabEvidence
+}
+
+export type EvidenceStatus =
+  | 'not_run'
+  | 'not_configured'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'missing_report'
+  | 'missing_metrics'
+  | 'stale'
+
+export interface EvidenceFinding {
+  id: number
+  runId: number
+  filePath: string
+  line: number
+  ruleId: string
+  category: string
+  severity: 'blocking' | 'advisory' | string
+  message: string
+  tool: string
+  fingerprint: string
+  disposition?: GitLabRiskDisposition | null
+}
+
+export interface EvidenceRun {
+  kind: string
+  label: string
+  status: EvidenceStatus
+  recordedStatus: string
+  fresh: boolean
+  summary: string
+  runId: number | null
+  targetId?: number
+  targetContextHash?: string
+  sourceCommit?: string
+  baseCommit?: string
+  policyLevel?: string
+  policyVersion?: string
+  output?: string
+  details?: Record<string, unknown>
+  producer?: string
+  toolVersion?: string
+  command?: string
+  environmentDigest?: string
+  rawReportPath?: string
+  rawReportSha256?: string
+  invokedBy?: number | null
+  startedAt?: string
+  finishedAt?: string | null
+  durationMs?: number | null
+  findings: EvidenceFinding[]
+  artifacts: GateArtifact[]
+}
+
+export interface GitLabEvidence {
+  currentContextHash: string
+  latestTargetId: number | null
+  kinds: EvidenceRun[]
 }
 
 export interface GitLabRiskRepositoryRefresh {

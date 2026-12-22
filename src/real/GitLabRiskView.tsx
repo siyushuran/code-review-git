@@ -3,9 +3,12 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Clock3,
+  Download,
   FileCode2,
   GitBranch,
   Link2,
+  Play,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -13,6 +16,8 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import type {
+  EvidenceFinding,
+  GitLabEvidence,
   GitLabMr,
   GitLabRiskContext,
   GitLabRiskFinding,
@@ -65,6 +70,8 @@ export default function GitLabRiskView({
   canRefreshRepositories,
   onRefreshRepositories,
   onDisposition,
+  onRunEvidence,
+  onEvidenceDisposition,
   onOpenInDiff,
   onOpenProjects,
 }: {
@@ -82,7 +89,13 @@ export default function GitLabRiskView({
   onDisposition: (
     analysisId: number,
     finding: GitLabRiskFinding,
-    status: 'confirmed' | 'dismissed',
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => Promise<void>
+  onRunEvidence: (kind: string) => Promise<void>
+  onEvidenceDisposition: (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
     note: string,
   ) => Promise<void>
   onOpenInDiff: (path: string) => void
@@ -464,6 +477,16 @@ export default function GitLabRiskView({
           </>
         )}
 
+        {risk.evidence && (
+          <EvidencePanel
+            evidence={risk.evidence}
+            mappingConfirmed={risk.mapping.confirmed && !mappingDirty}
+            busy={busy}
+            onRunEvidence={onRunEvidence}
+            onDisposition={onEvidenceDisposition}
+          />
+        )}
+
         {!analysis && (
           <section className="surface gitlab-risk-onboarding">
             <EmptyState
@@ -649,6 +672,283 @@ export default function GitLabRiskView({
   )
 }
 
+const DISPOSITION_LABEL: Record<string, string> = {
+  confirmed: '已确认存在风险',
+  dismissed: '已记录为无需处理',
+  fixed: '已标记修复',
+  reopened: '修复后再次出现',
+  exempted: '已豁免',
+}
+
+const EVIDENCE_STATUS_LABEL: Record<string, string> = {
+  not_run: '尚未运行',
+  not_configured: '未配置',
+  running: '执行中',
+  passed: '通过',
+  failed: '失败',
+  missing_report: '缺少报告',
+  missing_metrics: '缺少指标',
+  stale: '证据已过期',
+}
+
+const EVIDENCE_STATUS_TONE: Record<
+  string,
+  'neutral' | 'green' | 'red' | 'amber' | 'steel'
+> = {
+  not_run: 'neutral',
+  not_configured: 'neutral',
+  running: 'steel',
+  passed: 'green',
+  failed: 'red',
+  missing_report: 'amber',
+  missing_metrics: 'amber',
+  stale: 'amber',
+}
+
+function EvidencePanel({
+  evidence,
+  mappingConfirmed,
+  busy,
+  onRunEvidence,
+  onDisposition,
+}: {
+  evidence: GitLabEvidence
+  mappingConfirmed: boolean
+  busy: string
+  onRunEvidence: (kind: string) => Promise<void>
+  onDisposition: (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => Promise<void>
+}) {
+  const activeCount = evidence.kinds.filter((item) => item.fresh && item.status === 'passed').length
+  return (
+    <section className="surface gitlab-risk-evidence">
+      <header className="gitlab-risk-section-head compact">
+        <div>
+          <span className="eyebrow">GATE EVIDENCE</span>
+          <h2>运行时门禁证据</h2>
+          <p>
+            手动触发项目门禁并绑定当前 MR 提交、映射与策略版本；过期证据只保留追溯，不作为当前通过依据。
+          </p>
+        </div>
+        <span className="gitlab-risk-count">
+          {activeCount}/{evidence.kinds.length} 当前有效
+        </span>
+      </header>
+      {!mappingConfirmed && (
+        <div className="evidence-hint">
+          <AlertTriangle size={13} />
+          先确认本地项目映射，才能运行门禁取证。
+        </div>
+      )}
+      <div className="evidence-list">
+        {evidence.kinds.map((item) => {
+          const running = item.status === 'running'
+          const loading = busy === `evidence:${item.kind}`
+          const disabled =
+            !mappingConfirmed ||
+            running ||
+            (Boolean(busy) && busy !== `evidence:${item.kind}`)
+          return (
+            <article
+              className={cn('evidence-item', `evidence-status-${item.status}`)}
+              key={item.kind}
+            >
+              <div className="evidence-item-head">
+                <div className="evidence-item-title">
+                  <strong>{item.label}</strong>
+                  <Pill tone={EVIDENCE_STATUS_TONE[item.status] || 'neutral'}>
+                    {EVIDENCE_STATUS_LABEL[item.status] || item.status}
+                  </Pill>
+                  {item.runId !== null && <code>#{item.runId}</code>}
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={Play}
+                  loading={loading || running}
+                  disabled={disabled}
+                  onClick={() => void onRunEvidence(item.kind)}
+                >
+                  {running ? '执行中' : item.runId !== null ? '重新运行' : '运行取证'}
+                </Button>
+              </div>
+              <div className="evidence-item-meta">
+                <span>{item.summary}</span>
+                {item.finishedAt && (
+                  <span>
+                    <Clock3 size={11} /> {formatDateTime(item.finishedAt)}
+                  </span>
+                )}
+                {item.sourceCommit && (
+                  <span title={item.sourceCommit}>
+                    提交 <code>{item.sourceCommit.slice(0, 10)}</code>
+                  </span>
+                )}
+                {item.policyVersion && (
+                  <span title={item.policyVersion}>
+                    策略 {item.policyLevel} · <code>{item.policyVersion.slice(0, 8)}</code>
+                  </span>
+                )}
+                {item.producer && <code>{item.producer}</code>}
+                {item.environmentDigest && (
+                  <code title={item.environmentDigest}>
+                    env {item.environmentDigest.slice(0, 12)}
+                  </code>
+                )}
+                {item.rawReportPath && (
+                  <span title={item.rawReportSha256 || ''}>
+                    报告 <code>{item.rawReportPath}</code>
+                  </span>
+                )}
+              </div>
+              {item.runId !== null && !item.fresh && item.status !== 'stale' && (
+                <div className="evidence-stale-note">
+                  输入已变化，旧证据仅保留追溯。
+                </div>
+              )}
+              {item.artifacts.length > 0 && (
+                <div className="evidence-artifacts">
+                  {item.artifacts.map((artifact) => (
+                    <a
+                      className="evidence-artifact"
+                      key={artifact.id}
+                      href={artifact.downloadUrl}
+                    >
+                      <Download size={12} />
+                      {artifact.fileName}
+                      <code>{artifact.sha256.slice(0, 10)}</code>
+                    </a>
+                  ))}
+                </div>
+              )}
+              {item.findings.length > 0 && (
+                <div className="evidence-findings">
+                  {item.findings.map((finding) => (
+                    <EvidenceFindingRow
+                      key={finding.fingerprint}
+                      finding={finding}
+                      current={item.fresh && item.status !== 'running'}
+                      busy={busy}
+                      onDisposition={onDisposition}
+                    />
+                  ))}
+                </div>
+              )}
+            </article>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
+function EvidenceFindingRow({
+  finding,
+  current,
+  busy,
+  onDisposition,
+}: {
+  finding: EvidenceFinding
+  current: boolean
+  busy: string
+  onDisposition: (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => Promise<void>
+}) {
+  const [mode, setMode] = useState<'view' | 'actions' | 'dismiss'>(
+    finding.disposition ? 'view' : 'actions',
+  )
+  const [note, setNote] = useState(finding.disposition?.note || '')
+  useEffect(() => {
+    setMode(finding.disposition ? 'view' : 'actions')
+    setNote(finding.disposition?.note || '')
+  }, [finding.disposition?.status, finding.disposition?.decidedAt, finding.fingerprint])
+  const saving = busy === `evidence-disposition:${finding.fingerprint}`
+  const disposition = finding.disposition
+  return (
+    <div className={cn('evidence-finding', `severity-${finding.severity}`)}>
+      <div className="evidence-finding-head">
+        <strong>{finding.ruleId}</strong>
+        <span>{finding.category}</span>
+        <code>
+          {finding.filePath}:{finding.line}
+        </code>
+      </div>
+      <p>{finding.message}</p>
+      {disposition && mode === 'view' && (
+        <div className={cn('evidence-disposition', `disposition-${disposition.status}`)}>
+          <span>
+            <Check size={12} /> {DISPOSITION_LABEL[disposition.status] || disposition.status}
+            {disposition.note ? ` · ${disposition.note}` : ''}
+          </span>
+          {current && (
+            <button type="button" onClick={() => setMode('actions')}>
+              修改处置
+            </button>
+          )}
+        </div>
+      )}
+      {current && mode === 'actions' && (
+        <div className="evidence-finding-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={saving}
+            onClick={() => void onDisposition(finding.fingerprint, 'confirmed', note)}
+          >
+            确认需要关注
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={saving}
+            onClick={() => void onDisposition(finding.fingerprint, 'fixed', note)}
+          >
+            标记已修复
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={saving}
+            onClick={() => setMode('dismiss')}
+          >
+            无需处理
+          </Button>
+        </div>
+      )}
+      {current && mode === 'dismiss' && (
+        <div className="evidence-dismiss">
+          <textarea
+            rows={2}
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            placeholder="说明为什么该证据发现无需处理"
+          />
+          <div>
+            <Button variant="ghost" size="sm" onClick={() => setMode('actions')}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={saving}
+              disabled={!note.trim()}
+              onClick={() => void onDisposition(finding.fingerprint, 'dismissed', note.trim())}
+            >
+              保存无需处理
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function RiskFindingCard({
   finding,
   current,
@@ -662,7 +962,10 @@ function RiskFindingCard({
   busy: string
   compact?: boolean
   onOpen: () => void
-  onDisposition: (status: 'confirmed' | 'dismissed', note: string) => Promise<void>
+  onDisposition: (
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => Promise<void>
 }) {
   const [mode, setMode] = useState<'view' | 'actions' | 'dismiss'>(
     finding.disposition ? 'view' : 'actions',
@@ -716,14 +1019,14 @@ function RiskFindingCard({
       </div>
       {finding.disposition && mode === 'view' && (
         <div className={`risk-disposition ${finding.disposition.status}`}>
-          {finding.disposition.status === 'confirmed' ? (
+          {['confirmed', 'fixed'].includes(finding.disposition.status) ? (
             <CheckCircle2 size={14} />
           ) : (
             <X size={14} />
           )}
           <div>
             <strong>
-              {finding.disposition.status === 'confirmed' ? '已确认存在风险' : '已记录为无需处理'}
+              {DISPOSITION_LABEL[finding.disposition.status] || finding.disposition.status}
             </strong>
             <span>
               {finding.disposition.decidedByName || '评审者'} ·{' '}
@@ -747,6 +1050,14 @@ function RiskFindingCard({
             onClick={() => void onDisposition('confirmed', note)}
           >
             确认需要关注
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={deciding}
+            onClick={() => void onDisposition('fixed', note)}
+          >
+            标记为已修复
           </Button>
           <Button
             variant="ghost"

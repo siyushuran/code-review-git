@@ -147,7 +147,7 @@ try {
   await page.getByLabel('确认密码').fill('AdminPass123!')
   await page.getByRole('button', { name: '初始化并进入系统' }).click()
   await page.getByRole('heading', { name: '评审工作台' }).waitFor()
-  await page.getByText('分配给我的 Merge Requests').waitFor()
+  await page.getByText('与我相关的 Merge Requests').waitFor()
   await shot('real-workbench-empty')
 
   await page.locator('.nav-item').filter({ hasText: '团队与资质' }).click()
