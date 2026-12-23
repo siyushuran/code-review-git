@@ -9,9 +9,9 @@ import {
   EVIDENCE_KINDS,
   EVIDENCE_LABELS,
   dispositionView,
+  fingerprintFindings,
   hashStable,
   reviewTargetContext,
-  stableFindingFingerprint,
   stableJson,
 } from './evidence.mjs'
 
@@ -199,15 +199,11 @@ export function reopenFixedDispositions(
 
 export function addEvidenceFindings(db, run, findings) {
   db.prepare('DELETE FROM evidence_findings WHERE run_id = ?').run(run.id)
-  const sorted = [...(findings || [])].sort(
-    (left, right) =>
-      String(left.filePath || '').localeCompare(String(right.filePath || '')) ||
-      Number(left.line || 0) - Number(right.line || 0) ||
-      String(left.ruleId || '').localeCompare(String(right.ruleId || '')) ||
-      String(left.message || '').localeCompare(String(right.message || '')),
-  )
-  const occurrences = new Map()
-  const fingerprints = new Set()
+  const fingerprinted = fingerprintFindings(findings, {
+    subjectKind: run.subject_kind,
+    subjectId: run.subject_id,
+  })
+  const fingerprints = new Set(fingerprinted.map((finding) => finding.fingerprint))
   const insert = db.prepare(
     `
     INSERT INTO evidence_findings (
@@ -217,20 +213,7 @@ export function addEvidenceFindings(db, run, findings) {
   `,
   )
   const timestamp = nowIso()
-  for (const finding of sorted) {
-    const key = `${finding.tool || ''}|${finding.ruleId || ''}|${finding.filePath || ''}|${finding.message || ''}`
-    const occurrence = occurrences.get(key) || 0
-    occurrences.set(key, occurrence + 1)
-    const fingerprint = stableFindingFingerprint({
-      subjectKind: run.subject_kind,
-      subjectId: run.subject_id,
-      tool: finding.tool || '',
-      ruleId: finding.ruleId || '',
-      filePath: finding.filePath || '',
-      message: finding.message || '',
-      occurrence,
-    })
-    fingerprints.add(fingerprint)
+  for (const finding of fingerprinted) {
     insert.run(
       run.id,
       run.target_id,
@@ -243,7 +226,7 @@ export function addEvidenceFindings(db, run, findings) {
       finding.severity || 'advisory',
       finding.message || '',
       finding.tool || '',
-      fingerprint,
+      finding.fingerprint,
       timestamp,
     )
   }
@@ -253,7 +236,7 @@ export function addEvidenceFindings(db, run, findings) {
     fingerprints,
     timestamp,
   })
-  return { count: sorted.length, reopened }
+  return { count: fingerprinted.length, reopened }
 }
 
 export function countUnresolvedBlockingForRun(db, runId, timestamp = nowIso()) {
@@ -445,6 +428,56 @@ export function findingsForRun(db, runId) {
     .all(runId)
 }
 
+export const EVIDENCE_FINDINGS_EMBEDDED_LIMIT = 20
+export const EVIDENCE_FINDINGS_MAX_PAGE_SIZE = 100
+
+export function evidenceFindingCounts(db, runId) {
+  return db
+    .prepare(
+      `
+      SELECT COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN severity = 'blocking' THEN 1 ELSE 0 END), 0) AS blocking,
+             COALESCE(SUM(CASE WHEN severity != 'blocking' THEN 1 ELSE 0 END), 0) AS advisory
+      FROM evidence_findings
+      WHERE run_id = ?
+    `,
+    )
+    .get(runId)
+}
+
+export function findingsPageForRun(
+  db,
+  runId,
+  { offset = 0, limit = EVIDENCE_FINDINGS_EMBEDDED_LIMIT } = {},
+) {
+  const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0))
+  const safeLimit = Math.max(
+    1,
+    Math.min(
+      EVIDENCE_FINDINGS_MAX_PAGE_SIZE,
+      Math.trunc(Number(limit) || EVIDENCE_FINDINGS_EMBEDDED_LIMIT),
+    ),
+  )
+  const counts = evidenceFindingCounts(db, runId)
+  const rows = db
+    .prepare(
+      `
+      SELECT * FROM evidence_findings
+      WHERE run_id = ?
+      ORDER BY file_path, line, id
+      LIMIT ? OFFSET ?
+    `,
+    )
+    .all(runId, safeLimit, safeOffset)
+  return {
+    rows,
+    counts,
+    offset: safeOffset,
+    limit: safeLimit,
+    hasMore: safeOffset + rows.length < counts.total,
+  }
+}
+
 export function serializeEvidenceFinding(row, disposition = null) {
   return {
     id: row.id,
@@ -485,7 +518,12 @@ export function artifactsForRun(db, runId) {
 export function serializeEvidenceRun(
   db,
   row,
-  { currentContextHash, dispositions, includeDetails = true },
+  {
+    currentContextHash,
+    dispositions,
+    includeDetails = true,
+    findingsLimit = EVIDENCE_FINDINGS_EMBEDDED_LIMIT,
+  },
 ) {
   const fresh = Boolean(currentContextHash) && row.target_context_hash === currentContextHash
   const status =
@@ -498,6 +536,7 @@ export function serializeEvidenceRun(
           : 'stale'
   const details = parseJson(row.details_json, {})
   const targetContext = parseJson(row.target_context_json, {})
+  const findingPage = findingsPageForRun(db, row.id, { limit: findingsLimit })
   return {
     id: row.id,
     runId: row.id,
@@ -527,7 +566,14 @@ export function serializeEvidenceRun(
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     durationMs: row.duration_ms,
-    findings: findingsForRun(db, row.id).map((finding) =>
+    findingsTotal: findingPage.counts.total,
+    findingCounts: findingPage.counts,
+    findingsWindow: {
+      offset: findingPage.offset,
+      limit: findingPage.limit,
+      hasMore: findingPage.hasMore,
+    },
+    findings: findingPage.rows.map((finding) =>
       serializeEvidenceFinding(finding, dispositions?.get(finding.fingerprint) || null),
     ),
     artifacts: artifactsForRun(db, row.id).map((artifact) => ({
@@ -552,6 +598,9 @@ export function getSubjectEvidence(db, { subjectKind, subjectId, currentContextH
         fresh: false,
         summary: '尚未运行',
         runId: null,
+        findingsTotal: 0,
+        findingCounts: { total: 0, blocking: 0, advisory: 0 },
+        findingsWindow: { offset: 0, limit: 0, hasMore: false },
         findings: [],
         artifacts: [],
       }

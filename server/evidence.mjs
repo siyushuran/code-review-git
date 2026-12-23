@@ -34,7 +34,7 @@ export const BUILTIN_RULES = [
   },
 ]
 
-export const GATE_ENGINE_VERSION = 'gate-engine-v2'
+export const GATE_ENGINE_VERSION = 'gate-engine-v3'
 
 export const STATIC_RULES_VERSION = hashStable({
   version: 'static-rules-v1',
@@ -217,6 +217,97 @@ export function stableFindingFingerprint({
       Number(occurrence) || 0,
     ].join('|'),
   )
+}
+
+export function findingCounts(findings) {
+  const rows = Array.isArray(findings) ? findings : []
+  return {
+    total: rows.length,
+    blocking: rows.filter((finding) => finding.severity === 'blocking').length,
+    advisory: rows.filter((finding) => finding.severity !== 'blocking').length,
+  }
+}
+
+export function fingerprintFindings(findings, { subjectKind, subjectId }) {
+  const sorted = [...(findings || [])].sort(
+    (left, right) =>
+      String(left.filePath || '').localeCompare(String(right.filePath || '')) ||
+      Number(left.line || 0) - Number(right.line || 0) ||
+      String(left.ruleId || '').localeCompare(String(right.ruleId || '')) ||
+      String(left.message || '').localeCompare(String(right.message || '')) ||
+      String(left.tool || '').localeCompare(String(right.tool || '')),
+  )
+  const occurrences = new Map()
+  return sorted.map((finding) => {
+    const tool = String(finding.tool || '')
+    const ruleId = String(finding.ruleId || '')
+    const filePath = String(finding.filePath || '').replace(/\\/g, '/')
+    const message = String(finding.message || '')
+    const key = `${tool}|${ruleId}|${filePath}|${message}`
+    const occurrence = occurrences.get(key) || 0
+    occurrences.set(key, occurrence + 1)
+    return {
+      ...finding,
+      tool,
+      ruleId,
+      filePath,
+      message,
+      fingerprint:
+        typeof finding.fingerprint === 'string' && finding.fingerprint
+          ? finding.fingerprint
+          : stableFindingFingerprint({
+              subjectKind,
+              subjectId,
+              tool,
+              ruleId,
+              filePath,
+              message,
+              occurrence,
+            }),
+    }
+  })
+}
+
+export function compareScanFindings({
+  baseline,
+  source,
+  subjectKind,
+  subjectId,
+}) {
+  const baselineFindings = fingerprintFindings(baseline, { subjectKind, subjectId })
+  const sourceFindings = fingerprintFindings(source, { subjectKind, subjectId })
+  const baselineByFingerprint = new Map(
+    baselineFindings.map((finding) => [finding.fingerprint, finding]),
+  )
+  const sourceFingerprints = new Set(
+    sourceFindings.map((finding) => finding.fingerprint),
+  )
+  const introduced = []
+  const legacy = []
+  for (const finding of sourceFindings) {
+    const baselineFinding = baselineByFingerprint.get(finding.fingerprint)
+    const escalated =
+      finding.severity === 'blocking' && baselineFinding?.severity !== 'blocking'
+    if (!baselineFinding || escalated) introduced.push(finding)
+    else legacy.push(finding)
+  }
+  const resolved = baselineFindings.filter(
+    (finding) => !sourceFingerprints.has(finding.fingerprint),
+  )
+  return {
+    baselineFindings,
+    sourceFindings,
+    introduced,
+    legacy,
+    resolved,
+    counts: {
+      baseline: findingCounts(baselineFindings),
+      source: findingCounts(sourceFindings),
+      introduced: findingCounts(introduced),
+      legacy: findingCounts(legacy),
+      resolved: findingCounts(resolved),
+    },
+  }
 }
 
 export function dispositionView(row, now = new Date().toISOString()) {

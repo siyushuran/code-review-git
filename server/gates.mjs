@@ -1,12 +1,25 @@
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, globSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  globSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { normalizeProjectSettings, nowIso, parseJson } from './db.mjs'
 import {
   BUILTIN_RULES,
   EVIDENCE_KINDS,
   EVIDENCE_LABELS,
   STATIC_RULES_VERSION,
+  compareScanFindings,
 } from './evidence.mjs'
 import {
   addEvidenceArtifacts,
@@ -29,6 +42,7 @@ import {
 export const GATE_KINDS = EVIDENCE_KINDS
 
 export const GATE_LABELS = EVIDENCE_LABELS
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 export const CHECKLIST_TEMPLATE = [
   ['CK-01', '基础规范', '使用定长类型与明确宽度整数', '新增代码使用 stdint.h 定长类型，避免依赖平台相关宽度。', 1],
@@ -53,22 +67,45 @@ function truncate(value, limit = 120_000) {
   return text.length > limit ? `${text.slice(0, limit)}\n… 输出已截断` : text
 }
 
-function normalizeSarifPath(uri) {
-  let value = String(uri ?? '').replace(/\\/g, '/')
-  if (value.startsWith('file://')) {
+function normalizeSarifPath(uri, checkout) {
+  const raw = String(uri ?? '').replace(/\\/g, '/')
+  let decoded = raw
+  if (/^file:\/\//i.test(raw)) {
     try {
-      value = decodeURIComponent(new URL(value).pathname)
+      decoded = decodeURIComponent(new URL(raw).pathname)
     } catch {
-      value = value.replace(/^file:\/\//, '')
+      decoded = raw.replace(/^file:\/\//i, '')
+    }
+  } else {
+    try {
+      decoded = decodeURIComponent(raw)
+    } catch {
+      decoded = raw
     }
   }
-  value = value.replace(/^\.\//, '').replace(/^\/+/, '')
+  decoded = decoded.replace(/\\/g, '/')
+  if (checkout) {
+    const drivePath = /([A-Za-z]:\/.*)$/.exec(decoded)?.[1]
+    const absolute = drivePath && process.platform === 'win32'
+      ? path.resolve(drivePath)
+      : path.isAbsolute(decoded)
+        ? path.resolve(decoded)
+        : null
+    if (absolute) {
+      const relative = path.relative(path.resolve(checkout), absolute).replace(/\\/g, '/')
+      if (relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative)) {
+        return relative
+      }
+      return decoded.replace(/^\/+/, '')
+    }
+  }
+  let value = decoded.replace(/^\.\//, '').replace(/^\/+/, '')
   const marker = value.indexOf('src/')
   if (marker > 0) value = value.slice(marker)
   return value
 }
 
-function parseSarif(raw, fallbackTool) {
+function parseSarif(raw, fallbackTool, checkout) {
   const document = JSON.parse(raw)
   const findings = []
   let tool = null
@@ -79,7 +116,8 @@ function parseSarif(raw, fallbackTool) {
       const location = result.locations?.[0]?.physicalLocation
       const uri = location?.artifactLocation?.uri
       if (!uri) continue
-      const filePath = normalizeSarifPath(uri)
+      const filePath = normalizeSarifPath(uri, checkout)
+      if (!filePath) continue
       const line = Math.max(1, Number(location?.region?.startLine) || 1)
       const ruleId = String(result.ruleId || result.rule?.id || 'SARIF')
       const message = String(
@@ -140,7 +178,7 @@ function bufferSha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
 }
 
-function commandEnvironment(target, checkout, run) {
+function commandEnvironment(target, checkout, run, extraEnv = {}) {
   const sgDir = path.join(checkout, '.stackgate')
   mkdirSync(sgDir, { recursive: true })
   const env = {
@@ -156,15 +194,27 @@ function commandEnvironment(target, checkout, run) {
     STACKGATE_WORKDIR: checkout,
     STACKGATE_RUN_ID: String(run.id),
     STACKGATE_OUTPUT_DIR: sgDir,
+    STACKGATE_APP_ROOT: APP_ROOT,
+    STACKGATE_NODE: process.execPath,
   }
   if (target.subject_kind === 'review') {
     env.STACKGATE_REVIEW_ID = String(target.subject_id)
   }
+  for (const [key, value] of Object.entries(extraEnv || {})) {
+    if (value !== undefined && value !== null) env[key] = String(value)
+  }
   return { env, sgDir }
 }
 
-async function runConfiguredCommand(config, target, checkout, run, defaultTimeout = 300) {
-  const { env, sgDir } = commandEnvironment(target, checkout, run)
+async function runConfiguredCommand(
+  config,
+  target,
+  checkout,
+  run,
+  defaultTimeout = 300,
+  extraEnv = {},
+) {
+  const { env, sgDir } = commandEnvironment(target, checkout, run, extraEnv)
   const timeoutSec = Math.max(10, Number(config.timeoutSec) || defaultTimeout)
   const result = await runProcess(config.command, [], {
     cwd: checkout,
@@ -323,69 +373,297 @@ async function executeStatic(db, target, settings, diff, run) {
   }
 }
 
-async function executeScan(db, target, settings, checkout, run) {
-  const result = await runConfiguredCommand(settings.scan, target, checkout, run)
-  const sarifPath = parseSarifPathInside(checkout, settings.scan.sarifPath)
-  let findings = []
-  let tool = '外部扫描工具'
-  let parseError = ''
-  let missingReport = false
-  let rawReportPath = ''
-  let rawReportSha256 = ''
-  if (sarifPath && existsSync(sarifPath)) {
-    const reportBuffer = readFileSync(sarifPath)
-    rawReportPath = String(settings.scan.sarifPath || '')
-    rawReportSha256 = bufferSha256(reportBuffer)
-    try {
-      const parsed = parseSarif(reportBuffer.toString('utf8'), tool)
-      findings = parsed.findings
-      tool = parsed.tool
-      addEvidenceFindings(db, run, findings)
-    } catch (error) {
-      parseError = `SARIF 报告解析失败：${error.message}`
+function readScanPlanSummary(planFile) {
+  const fallback = {
+    scope: 'tool-defined',
+    targets: null,
+    projectUnits: null,
+    dependencyGraph: '',
+    fallbackReason: '',
+  }
+  if (!planFile || !existsSync(planFile)) return fallback
+  try {
+    const plan = JSON.parse(readFileSync(planFile, 'utf8'))
+    if (!plan || plan.version !== 1) return fallback
+    return {
+      scope: ['changed-units', 'impacted-units', 'full'].includes(plan.scope)
+        ? plan.scope
+        : fallback.scope,
+      targets: Array.isArray(plan.targets) ? plan.targets.length : null,
+      projectUnits: Number.isInteger(plan.projectUnits) ? plan.projectUnits : null,
+      dependencyGraph: String(plan.dependencyGraph || '').slice(0, 80),
+      fallbackReason: String(plan.fallbackReason || '').slice(0, 300),
     }
-  } else if (sarifPath) {
-    missingReport = true
+  } catch {
+    return fallback
   }
-  const unresolved = countUnresolvedBlockingForRun(db, run.id)
-  let status = 'passed'
-  let summary = `外部扫描通过 · ${findings.length} 条报告`
-  if (result.timedOut) {
-    status = 'failed'
-    summary = '外部扫描超时'
-  } else if (result.code !== 0) {
-    status = 'failed'
-    summary = `外部扫描失败 · 退出码 ${result.code}`
-  } else if (parseError) {
-    status = 'failed'
-    summary = parseError
-  } else if (missingReport) {
-    status = 'missing_report'
-    summary = '命令执行完成，但未找到配置的 SARIF 报告文件。'
-  } else if (unresolved > 0) {
-    status = 'failed'
-    summary = `外部扫描发现 ${unresolved} 项未豁免强制问题`
-  }
-  return {
-    status,
-    summary,
-    output: truncate(result.output),
-    details: {
+}
+
+async function executeScan(db, target, settings, checkout, run, { project, diff }) {
+  const sharedDir = mkdtempSync(path.join(os.tmpdir(), 'stackgate-scan-'))
+  const inputFile = path.join(sharedDir, 'scan-input.json')
+  const planFile = path.join(sharedDir, 'scan-plan.json')
+  try {
+    writeFileSync(
+      inputFile,
+      JSON.stringify({
+        version: 1,
+        baseCommit: target.base_commit || '',
+        sourceCommit: target.source_commit || '',
+        files: (diff?.files || []).map((file) => ({
+          path: file.path,
+          oldPath: file.oldPath || '',
+          status: file.status || 'modified',
+          binary: Boolean(file.binary),
+        })),
+      }),
+    )
+    const scanEnv = {
+      STACKGATE_SCAN_MODE: 'source',
+      STACKGATE_SCAN_INPUT: inputFile,
+      STACKGATE_SCAN_PLAN: planFile,
+    }
+    const result = await runConfiguredCommand(
+      settings.scan,
+      target,
+      checkout,
+      run,
+      300,
+      scanEnv,
+    )
+    const sarifPath = parseSarifPathInside(checkout, settings.scan.sarifPath)
+    let findings = []
+    let tool = '外部扫描工具'
+    let parseError = ''
+    let missingReport = false
+    let rawReportPath = ''
+    let rawReportSha256 = ''
+    if (sarifPath && existsSync(sarifPath)) {
+      const reportBuffer = readFileSync(sarifPath)
+      rawReportPath = String(settings.scan.sarifPath || '')
+      rawReportSha256 = bufferSha256(reportBuffer)
+      try {
+        const parsed = parseSarif(reportBuffer.toString('utf8'), tool, checkout)
+        findings = parsed.findings
+        tool = parsed.tool
+      } catch (error) {
+        parseError = `SARIF 报告解析失败：${error.message}`
+      }
+    } else if (sarifPath) {
+      missingReport = true
+    }
+    const details = {
       exitCode: result.code,
       timedOut: result.timedOut,
+      durationMs: result.durationMs,
       tool,
       findings: findings.length,
       blocking: findings.filter((finding) => finding.severity === 'blocking').length,
+      advisory: findings.filter((finding) => finding.severity !== 'blocking').length,
       sarifPath: settings.scan.sarifPath || null,
       parseError: parseError || null,
       missingReport,
-    },
-    producer: tool,
-    toolVersion: '',
-    command: settings.scan.command,
-    environment: result.environment,
-    rawReportPath,
-    rawReportSha256,
+    }
+    const failedResult = ({
+      status = 'failed',
+      summary,
+      output = result.output,
+      extraDetails = {},
+    }) => ({
+      status,
+      summary,
+      output: truncate(output),
+      details: { ...details, ...extraDetails },
+      producer: tool,
+      toolVersion: '',
+      command: settings.scan.command,
+      environment: result.environment,
+      rawReportPath,
+      rawReportSha256,
+    })
+    if (result.timedOut) {
+      return failedResult({ summary: '外部扫描超时' })
+    }
+    if (result.code !== 0) {
+      return failedResult({ summary: `外部扫描失败 · 退出码 ${result.code}` })
+    }
+    if (parseError) {
+      return failedResult({ summary: parseError })
+    }
+    if (missingReport) {
+      return failedResult({
+        status: 'missing_report',
+        summary: '命令执行完成，但未找到配置的 SARIF 报告文件。',
+      })
+    }
+    if (!sarifPath) {
+      return failedResult({
+        status: 'not_configured',
+        summary: '尚未配置外部扫描 SARIF 报告路径，无法判定新增问题',
+      })
+    }
+
+    const scanScope = readScanPlanSummary(planFile)
+    const baselineEnv = {
+      STACKGATE_SCAN_MODE: 'baseline',
+      STACKGATE_SCAN_INPUT: inputFile,
+      STACKGATE_SCAN_PLAN: planFile,
+    }
+    let baseline = null
+    if (!target.base_commit) {
+      baseline = { error: '缺少基线提交' }
+    } else {
+      try {
+        baseline = await withCheckout(project.location, target.base_commit, async (baseCheckout) => {
+          const baselineResult = await runConfiguredCommand(
+            settings.scan,
+            target,
+            baseCheckout,
+            run,
+            300,
+            baselineEnv,
+          )
+          const baselineSarifPath = parseSarifPathInside(
+            baseCheckout,
+            settings.scan.sarifPath,
+          )
+          let baselineFindings = []
+          let baselineTool = '外部扫描工具'
+          let baselineParseError = ''
+          let baselineMissingReport = false
+          let baselineRawReportSha256 = ''
+          if (baselineSarifPath && existsSync(baselineSarifPath)) {
+            const reportBuffer = readFileSync(baselineSarifPath)
+            baselineRawReportSha256 = bufferSha256(reportBuffer)
+            try {
+              const parsed = parseSarif(
+                reportBuffer.toString('utf8'),
+                baselineTool,
+                baseCheckout,
+              )
+              baselineFindings = parsed.findings
+              baselineTool = parsed.tool
+            } catch (error) {
+              baselineParseError = error.message
+            }
+          } else if (baselineSarifPath) {
+            baselineMissingReport = true
+          }
+          return {
+            result: baselineResult,
+            findings: baselineFindings,
+            tool: baselineTool,
+            parseError: baselineParseError,
+            missingReport: baselineMissingReport,
+            rawReportPath: String(settings.scan.sarifPath || ''),
+            rawReportSha256: baselineRawReportSha256,
+          }
+        })
+      } catch (error) {
+        baseline = { error: error.message }
+      }
+    }
+    const combinedOutput = baseline?.result
+      ? [result.output, '[基线扫描]', baseline.result.output].filter(Boolean).join('\n')
+      : result.output
+    const baselineDetails = baseline?.result
+      ? {
+          exitCode: baseline.result.code,
+          timedOut: baseline.result.timedOut,
+          durationMs: baseline.result.durationMs,
+          rawReportPath: baseline.rawReportPath,
+          rawReportSha256: baseline.rawReportSha256,
+          parseError: baseline.parseError || null,
+          missingReport: baseline.missingReport,
+        }
+      : { error: baseline?.error || '基线扫描不可用' }
+    const baselineFailed = (status, summary) =>
+      failedResult({
+        status,
+        summary,
+        output: combinedOutput,
+        extraDetails: { scanScope, baseline: baselineDetails },
+      })
+    if (!baseline?.result) {
+      return baselineFailed(
+        'failed',
+        `基线扫描不可用：${String(baseline?.error || '未知错误').slice(0, 300)}`,
+      )
+    }
+    if (baseline.result.timedOut) {
+      return baselineFailed('failed', '基线外部扫描超时，无法判定本次新增问题')
+    }
+    if (baseline.result.code !== 0) {
+      return baselineFailed(
+        'failed',
+        `基线外部扫描失败 · 退出码 ${baseline.result.code}`,
+      )
+    }
+    if (baseline.missingReport) {
+      return baselineFailed(
+        'missing_report',
+        '基线扫描未生成配置的 SARIF 报告，无法判定本次新增问题',
+      )
+    }
+    if (baseline.parseError) {
+      return baselineFailed(
+        'failed',
+        `基线 SARIF 报告解析失败：${baseline.parseError}`,
+      )
+    }
+    if (baseline.tool !== tool) {
+      return baselineFailed(
+        'failed',
+        `基线与当前扫描工具不一致：${tool} / ${baseline.tool}`,
+      )
+    }
+
+    const delta = compareScanFindings({
+      baseline: baseline.findings,
+      source: findings,
+      subjectKind: run.subject_kind,
+      subjectId: run.subject_id,
+    })
+    const inserted = addEvidenceFindings(db, run, delta.introduced)
+    const unresolved = countUnresolvedBlockingForRun(db, run.id)
+    const counts = delta.counts
+    let status = 'passed'
+    let summary = `外部扫描通过 · 本次无新增问题（存量强制 ${counts.legacy.blocking} 项不阻断）`
+    if (unresolved > 0) {
+      status = 'failed'
+      summary = `本次外部扫描新增强制 ${unresolved} 项未豁免问题（存量强制 ${counts.legacy.blocking} 项不阻断）`
+    } else if (counts.introduced.blocking > 0) {
+      summary = `外部扫描通过 · 本次新增 ${counts.introduced.blocking} 项强制发现均已豁免（存量强制 ${counts.legacy.blocking} 项不阻断）`
+    } else if (counts.introduced.advisory > 0) {
+      summary = `外部扫描通过 · 本次新增建议 ${counts.introduced.advisory} 项（存量强制 ${counts.legacy.blocking} 项不阻断）`
+    }
+    return {
+      status,
+      summary,
+      output: truncate(combinedOutput),
+      details: {
+        ...details,
+        scanScope,
+        baseline: baselineDetails,
+        comparison: {
+          baseline: counts.baseline,
+          source: counts.source,
+          introduced: counts.introduced,
+          legacy: counts.legacy,
+          resolved: counts.resolved,
+        },
+        storedFindings: delta.introduced.length,
+        reopened: inserted.reopened,
+      },
+      producer: tool,
+      toolVersion: '',
+      command: settings.scan.command,
+      environment: result.environment,
+      rawReportPath,
+      rawReportSha256,
+    }
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
   }
 }
 
@@ -784,10 +1062,19 @@ export function startGateExecution({
     commandKey && settings[commandKey] && typeof settings[commandKey].command === 'string'
       ? settings[commandKey].command.trim()
       : ''
+  const missingScanReport =
+    kind === 'scan' &&
+    Boolean(command) &&
+    !String(settings.scan?.sarifPath || '').trim()
   const startedAt = nowIso()
-  const initialStatus = kind !== 'static' && !command ? 'not_configured' : 'running'
+  const initialStatus =
+    kind !== 'static' && (!command || missingScanReport) ? 'not_configured' : 'running'
   const initialSummary =
-    initialStatus === 'not_configured' ? '尚未在项目设置中配置命令' : '正在执行'
+    initialStatus === 'not_configured'
+      ? missingScanReport
+        ? '尚未配置外部扫描 SARIF 报告路径'
+        : '尚未在项目设置中配置命令'
+      : '正在执行'
   const run = createEvidenceRun(db, {
     target,
     gateKind: kind,
@@ -803,11 +1090,13 @@ export function startGateExecution({
         status: 'not_configured',
         summary: initialSummary,
         output: '',
-        details: { reason: 'command_not_configured' },
+        details: {
+          reason: missingScanReport ? 'sarif_path_not_configured' : 'command_not_configured',
+        },
       },
       producer: '',
       toolVersion: '',
-      command: '',
+      command,
       environment: {
         runtime: runtimeDescriptor(),
         mode: kind,
@@ -821,12 +1110,13 @@ export function startGateExecution({
     let raw
     try {
       raw = await withCheckout(project.location, target.source_commit, async (checkout) => {
+        const diff =
+          kind === 'static' || kind === 'scan' ? await diffProvider({ checkout }) : null
         if (kind === 'static') {
-          const diff = await diffProvider({ checkout })
           return executeStatic(db, target, settings, diff, run)
         }
         if (kind === 'scan') {
-          return executeScan(db, target, settings, checkout, run)
+          return executeScan(db, target, settings, checkout, run, { project, diff })
         }
         if (kind === 'build') {
           return executeBuild(db, artifactRoot, target, settings, checkout, run)

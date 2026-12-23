@@ -44,16 +44,38 @@ writeFileSync(
   path.join(repoDir, 'tools', 'write-evidence.mjs'),
   `import { mkdirSync, writeFileSync } from 'node:fs'
 mkdirSync('reports', { recursive: true })
+const baselineResults = [{
+  ruleId: 'EXT-LEGACY-BLOCK',
+  level: 'error',
+  message: { text: '历史代码中的强制问题，本次不应阻断。' },
+  locations: [{ physicalLocation: { artifactLocation: { uri: 'src/app.c' }, region: { startLine: 6 } } }]
+}, {
+  ruleId: 'EXT-RULE-1',
+  level: 'warning',
+  message: { text: '确认长度范围与调用方约束一致。' },
+  locations: [{ physicalLocation: { artifactLocation: { uri: 'src/app.c' }, region: { startLine: 6 } } }]
+}, {
+  ruleId: 'EXT-ABS-URI',
+  level: 'warning',
+  message: { text: '确认绝对路径被归一化到评审工作区。' },
+  locations: [{ physicalLocation: { artifactLocation: { uri: 'file://HOST/' + process.cwd().replace(/\\\\/g, '/') + '/src/app.c' }, region: { startLine: 6 } } }]
+}]
+const results = process.env.STACKGATE_SCAN_MODE === 'baseline'
+  ? baselineResults
+  : [
+      ...baselineResults,
+      {
+        ruleId: 'EXT-NEW-ADVISORY',
+        level: 'warning',
+        message: { text: '本次变更新引入的建议项。' },
+        locations: [{ physicalLocation: { artifactLocation: { uri: 'src/app.c' }, region: { startLine: 8 } } }]
+      }
+    ]
 writeFileSync('reports/scan.sarif', JSON.stringify({
   version: '2.1.0',
   runs: [{
     tool: { driver: { name: 'Fixture SARIF Scanner' } },
-    results: [{
-      ruleId: 'EXT-RULE-1',
-      level: 'warning',
-      message: { text: '确认长度范围与调用方约束一致。' },
-      locations: [{ physicalLocation: { artifactLocation: { uri: 'src/app.c' }, region: { startLine: 6 } } }]
-    }]
+    results
   }]
 }))
 writeFileSync('reports/resources.json', JSON.stringify({
@@ -351,7 +373,24 @@ try {
   assert.equal(scanGate?.status, 'passed', JSON.stringify(scanGate))
   assert.equal(scanGate?.rawReportPath, 'reports/scan.sarif')
   assert.match(scanGate?.rawReportSha256 || '', /^[a-f0-9]{64}$/)
-  assert.ok(review.findings.some((finding) => finding.ruleId === 'EXT-RULE-1' && finding.severity === 'advisory'))
+  assert.equal(scanGate?.details?.comparison?.baseline?.blocking, 1)
+  assert.equal(scanGate?.details?.comparison?.source?.blocking, 1)
+  assert.equal(scanGate?.details?.comparison?.introduced?.blocking, 0)
+  assert.equal(scanGate?.details?.comparison?.introduced?.advisory, 1)
+  assert.equal(scanGate?.details?.comparison?.legacy?.blocking, 1)
+  assert.deepEqual(
+    (scanGate?.findings || []).map((finding) => finding.ruleId),
+    ['EXT-NEW-ADVISORY'],
+  )
+  assert.ok(
+    review.findings.some(
+      (finding) =>
+        finding.ruleId === 'EXT-NEW-ADVISORY' &&
+        finding.filePath === 'src/app.c' &&
+        finding.severity === 'advisory',
+    ),
+  )
+  assert.ok(!review.findings.some((finding) => finding.ruleId === 'EXT-LEGACY-BLOCK'))
   const resourceGate = review.gates.find((gate) => gate.kind === 'resource')
   assert.equal(resourceGate?.details.metrics.flashBytes, 1024)
   assert.equal(review.artifacts.length, 1)
