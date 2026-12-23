@@ -181,6 +181,8 @@ export interface GateRun {
   baseCommit?: string
   policyLevel?: string
   policyVersion?: string
+  engineVersion?: string
+  staticRulesVersion?: string
   invokedBy: number | null
   startedAt: string
   finishedAt: string | null
@@ -706,6 +708,8 @@ export interface EvidenceRun {
   baseCommit?: string
   policyLevel?: string
   policyVersion?: string
+  engineVersion?: string
+  staticRulesVersion?: string
   output?: string
   details?: Record<string, unknown>
   producer?: string

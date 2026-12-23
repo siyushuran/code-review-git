@@ -34,6 +34,7 @@ import {
 import {
   artifactsForRun,
   buildReviewTargetContext,
+  currentEvidenceRuns,
   findingsForRun,
   latestEvidenceRuns,
   serializeEvidenceFinding,
@@ -229,6 +230,23 @@ export function createApplication(options = {}) {
     secretKey: loadOrCreateSecretKey(dataRoot),
   })
   const routes = []
+
+  function sendArtifactDownload(res, artifact) {
+    const absolute = path.resolve(artifactRoot, artifact.stored_path)
+    if (!absolute.startsWith(artifactRoot + path.sep) || !existsSync(absolute)) {
+      throw new HttpError(404, '归档文件不存在')
+    }
+    const buffer = readFileSync(absolute)
+    const filename = encodeURIComponent(artifact.file_name)
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': buffer.length,
+      'Content-Disposition': `attachment; filename*=UTF-8''${filename}`,
+      'X-Content-SHA256': artifact.sha256,
+      'Cache-Control': 'no-store',
+    })
+    res.end(buffer)
+  }
 
   function currentUser(req) {
     const cookie = parseCookies(req.headers.cookie)[COOKIE_NAME]
@@ -438,10 +456,16 @@ export function createApplication(options = {}) {
       const unresolved = runFindings.filter(
         (finding) => finding.severity === 'blocking' && !finding.exempted,
       ).length
-      let effectiveStatus = fresh ? run.status : 'stale'
+      let effectiveStatus = fresh
+        ? run.status
+        : run.status === 'running'
+          ? 'running'
+          : 'stale'
       let effectiveSummary = fresh
         ? run.summary
-        : `证据已过期，需重新运行（原状态：${run.status}）`
+        : run.status === 'running'
+          ? '正在执行；输入已变化，完成后该证据将标记为过期'
+          : `证据已过期，需重新运行（原状态：${run.status}）`
       if (fresh && run.status === 'passed' && unresolved > 0) {
         effectiveStatus = 'failed'
         effectiveSummary = `${unresolved} 项强制发现尚未豁免或修复`
@@ -469,6 +493,8 @@ export function createApplication(options = {}) {
         baseCommit: run.target_base_commit || '',
         policyLevel: run.target_policy_level || '',
         policyVersion: run.target_policy_version || '',
+        engineVersion: parseJson(run.target_context_json, {}).engineVersion || '',
+        staticRulesVersion: parseJson(run.target_context_json, {}).staticRulesVersion || '',
         invokedBy: run.invoked_by,
         startedAt: run.started_at,
         finishedAt: run.finished_at,
@@ -901,6 +927,20 @@ export function createApplication(options = {}) {
     const result = await gitlabService.getMrEvidence(ctx.user.id, Number(ctx.params.id))
     sendJson(ctx.res, 200, result)
   })
+
+  addRoute(
+    routes,
+    'GET',
+    '/api/gitlab/mrs/:id/evidence/artifacts/:artifactId/download',
+    (ctx) => {
+      const artifact = gitlabService.getMrEvidenceArtifact(
+        ctx.user.id,
+        Number(ctx.params.id),
+        Number(ctx.params.artifactId),
+      )
+      sendArtifactDownload(ctx.res, artifact)
+    },
+  )
 
   addRoute(routes, 'POST', '/api/gitlab/mrs/:id/evidence/:kind/run', async (ctx) => {
     const result = await gitlabService.startMrEvidence(
@@ -1992,6 +2032,9 @@ export function createApplication(options = {}) {
   addRoute(routes, 'POST', '/api/reviews/:id/exemptions', async (ctx) => {
     const row = reviewRow(ctx.params.id)
     const body = await ctx.body()
+    const project = requireProject(row.project_id)
+    const policy = getPolicy(row.safety_level)
+    const reviewContext = buildReviewTargetContext({ review: row, project, policy })
     const findingId = Number(body.findingId)
     const finding = db
       .prepare(
@@ -1999,8 +2042,15 @@ export function createApplication(options = {}) {
       )
       .get(findingId, row.id)
     if (!finding) throw new HttpError(404, '扫描发现不存在')
+    const activeRuns = currentEvidenceRuns(db, {
+      subjectKind: 'review',
+      subjectId: row.id,
+      currentContextHash: reviewContext.contextHash,
+    })
+    if (!activeRuns.some((run) => run.id === finding.run_id)) {
+      throw new HttpError(409, '该发现不属于当前有效的门禁证据，请重新运行对应门禁后再处置')
+    }
     if (finding.severity !== 'blocking') throw new HttpError(400, '仅强制级发现需要申请豁免')
-    const policy = getPolicy(row.safety_level)
     if (!ctx.user.roles.includes('fse')) {
       throw new HttpError(403, '仅功能安全工程师可批准规则豁免')
     }
@@ -2091,20 +2141,10 @@ export function createApplication(options = {}) {
     const artifact = db
       .prepare('SELECT * FROM evidence_artifacts WHERE id = ?')
       .get(Number(ctx.params.id))
-    if (!artifact) throw new HttpError(404, '产物不存在')
-    const absolute = path.resolve(artifactRoot, artifact.stored_path)
-    if (!absolute.startsWith(artifactRoot + path.sep) || !existsSync(absolute)) {
-      throw new HttpError(404, '归档文件不存在')
+    if (!artifact || artifact.subject_kind === 'gitlab_mr') {
+      throw new HttpError(404, '产物不存在')
     }
-    const buffer = readFileSync(absolute)
-    const filename = encodeURIComponent(artifact.file_name)
-    ctx.res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': buffer.length,
-      'Content-Disposition': `attachment; filename*=UTF-8''${filename}`,
-      'X-Content-SHA256': artifact.sha256,
-    })
-    ctx.res.end(buffer)
+    sendArtifactDownload(ctx.res, artifact)
   })
 
   addRoute(routes, 'GET', '/api/audit', (ctx) => {

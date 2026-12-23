@@ -792,6 +792,11 @@ function EvidencePanel({
                     策略 {item.policyLevel} · <code>{item.policyVersion.slice(0, 8)}</code>
                   </span>
                 )}
+                {item.staticRulesVersion && (
+                  <span title={`${item.engineVersion || ''} / ${item.staticRulesVersion}`}>
+                    规则 <code>{item.staticRulesVersion.slice(0, 8)}</code>
+                  </span>
+                )}
                 {item.producer && <code>{item.producer}</code>}
                 {item.environmentDigest && (
                   <code title={item.environmentDigest}>

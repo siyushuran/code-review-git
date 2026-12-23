@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, globSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { normalizeProjectSettings, nowIso, parseJson } from './db.mjs'
-import { EVIDENCE_KINDS, EVIDENCE_LABELS } from './evidence.mjs'
+import {
+  BUILTIN_RULES,
+  EVIDENCE_KINDS,
+  EVIDENCE_LABELS,
+  STATIC_RULES_VERSION,
+} from './evidence.mjs'
 import {
   addEvidenceArtifacts,
   addEvidenceFindings,
@@ -24,30 +29,6 @@ import {
 export const GATE_KINDS = EVIDENCE_KINDS
 
 export const GATE_LABELS = EVIDENCE_LABELS
-
-const BUILTIN_RULES = [
-  {
-    id: 'SG-UNSAFE-API',
-    category: '缓冲区安全',
-    severity: 'blocking',
-    pattern: /\b(?:gets|strcpy|strcat|sprintf|vsprintf)\s*\(/,
-    message: '使用了无边界保证的字符串 API，请改用带长度边界的实现或补充可证明安全的封装。',
-  },
-  {
-    id: 'SG-DYNAMIC-MEMORY',
-    category: '资源与内存',
-    severity: 'blocking',
-    pattern: /\b(?:malloc|calloc|realloc|free)\s*\(/,
-    message: '安全关键嵌入式代码中发现动态内存调用；如项目允许动态分配，请在项目设置中显式开启。',
-  },
-  {
-    id: 'SG-PENDING-MARKER',
-    category: '可维护性',
-    severity: 'advisory',
-    pattern: /\b(?:TODO|FIXME|XXX)\b/,
-    message: '变更中仍包含待办标记，请在合并前确认是否闭环。',
-  },
-]
 
 export const CHECKLIST_TEMPLATE = [
   ['CK-01', '基础规范', '使用定长类型与明确宽度整数', '新增代码使用 stdint.h 定长类型，避免依赖平台相关宽度。', 1],
@@ -332,7 +313,7 @@ async function executeStatic(db, target, settings, diff, run) {
       reopened: inserted.reopened,
     },
     producer: 'StackGate 内置规则',
-    toolVersion: 'builtin-rules-v1',
+    toolVersion: STATIC_RULES_VERSION,
     command: '',
     environment: {
       runtime: runtimeDescriptor(),

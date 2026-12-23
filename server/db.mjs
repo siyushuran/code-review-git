@@ -783,6 +783,7 @@ export function initDatabase(dbPath) {
     })
   }
   migrateLegacyEvidence(db)
+  recoverInterruptedEvidenceRuns(db)
   return db
 }
 
@@ -849,6 +850,13 @@ function migrateLegacyEvidence(db) {
         policy,
         settings,
       })
+      const legacyContextHash = `legacy:${context.subjectKind}:${context.subjectId}:${context.contextHash}`
+      const legacyContext = {
+        ...context,
+        contextHash: legacyContextHash,
+        legacy: true,
+        legacyCurrentContextHash: context.contextHash,
+      }
       const timestamp = nowIso()
       db.prepare(
         `
@@ -870,8 +878,8 @@ function migrateLegacyEvidence(db) {
         context.targetRef,
         context.policyLevel,
         context.policyVersion,
-        context.contextHash,
-        JSON.stringify(context),
+        legacyContextHash,
+        JSON.stringify(legacyContext),
         timestamp,
         timestamp,
       )
@@ -882,7 +890,7 @@ function migrateLegacyEvidence(db) {
           WHERE subject_kind = 'review' AND subject_id = ? AND context_hash = ?
         `,
         )
-        .get(reviewId, context.contextHash)
+        .get(reviewId, legacyContextHash)
       const runMap = new Map()
       const legacyRuns = db
         .prepare('SELECT * FROM gate_runs WHERE review_id = ? ORDER BY id')
@@ -1129,6 +1137,54 @@ function migrateLegacyEvidence(db) {
         row.decided_at,
         row.decided_at,
       )
+    }
+  })
+}
+
+function recoverInterruptedEvidenceRuns(db) {
+  const rows = db
+    .prepare(
+      `
+      SELECT id, target_id, subject_kind, subject_id, gate_kind, started_at
+      FROM evidence_runs
+      WHERE status = 'running'
+    `,
+    )
+    .all()
+  if (rows.length === 0) return
+  const timestamp = nowIso()
+  transaction(db, () => {
+    const update = db.prepare(
+      `
+      UPDATE evidence_runs
+      SET status = 'failed', summary = ?, output = ?, finished_at = ?, duration_ms = ?
+      WHERE id = ? AND status = 'running'
+    `,
+    )
+    for (const row of rows) {
+      const startedAtMs = new Date(row.started_at).getTime()
+      const durationMs = Number.isFinite(startedAtMs)
+        ? Math.max(0, new Date(timestamp).getTime() - startedAtMs)
+        : null
+      update.run(
+        '服务重启，运行中断，请重新运行',
+        '服务重启导致门禁运行中断。',
+        timestamp,
+        durationMs,
+        row.id,
+      )
+      audit(db, {
+        actorId: null,
+        action: `evidence.${row.gate_kind}.failed`,
+        entityType: row.subject_kind,
+        entityId: row.subject_id,
+        detail: {
+          runId: row.id,
+          targetId: row.target_id,
+          reason: 'process_restart',
+          recovered: true,
+        },
+      })
     }
   })
 }

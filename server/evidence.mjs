@@ -10,6 +10,44 @@ export const EVIDENCE_LABELS = {
   resource: '资源占用分析',
 }
 
+export const BUILTIN_RULES = [
+  {
+    id: 'SG-UNSAFE-API',
+    category: '缓冲区安全',
+    severity: 'blocking',
+    pattern: /\b(?:gets|strcpy|strcat|sprintf|vsprintf)\s*\(/,
+    message: '使用了无边界保证的字符串 API，请改用带长度边界的实现或补充可证明安全的封装。',
+  },
+  {
+    id: 'SG-DYNAMIC-MEMORY',
+    category: '资源与内存',
+    severity: 'blocking',
+    pattern: /\b(?:malloc|calloc|realloc|free)\s*\(/,
+    message: '安全关键嵌入式代码中发现动态内存调用；如项目允许动态分配，请在项目设置中显式开启。',
+  },
+  {
+    id: 'SG-PENDING-MARKER',
+    category: '可维护性',
+    severity: 'advisory',
+    pattern: /\b(?:TODO|FIXME|XXX)\b/,
+    message: '变更中仍包含待办标记，请在合并前确认是否闭环。',
+  },
+]
+
+export const GATE_ENGINE_VERSION = 'gate-engine-v2'
+
+export const STATIC_RULES_VERSION = hashStable({
+  version: 'static-rules-v1',
+  rules: BUILTIN_RULES.map((rule) => ({
+    id: rule.id,
+    category: rule.category,
+    severity: rule.severity,
+    pattern: rule.pattern.source,
+    flags: rule.pattern.flags,
+    message: rule.message,
+  })),
+})
+
 export const EVIDENCE_STATUSES = [
   'not_run',
   'not_configured',
@@ -97,6 +135,8 @@ export function reviewTargetContext({
     policyLevel: String(policyLevel || ''),
     policyVersion: policyVersion(policy),
     settingsHash: hashStable(settings || {}),
+    engineVersion: GATE_ENGINE_VERSION,
+    staticRulesVersion: STATIC_RULES_VERSION,
   }
   return { ...fields, contextHash: hashStable(fields) }
 }
@@ -110,6 +150,8 @@ export function gitlabTargetContext({
   startSha,
   sourceBranch,
   targetBranch,
+  policyLevel,
+  policy,
   diffHash,
   mappingHash,
   mappings,
@@ -127,9 +169,11 @@ export function gitlabTargetContext({
     targetRef: String(targetBranch || ''),
     mergeBaseSha: String(mergeBaseSha || ''),
     startSha: String(startSha || ''),
-    policyLevel: 'EVIDENCE',
-    policyVersion: sha256Text('gitlab-evidence-v1'),
+    policyLevel: String(policyLevel || 'QA'),
+    policyVersion: policyVersion(policy),
     settingsHash: hashStable(settings || {}),
+    engineVersion: GATE_ENGINE_VERSION,
+    staticRulesVersion: STATIC_RULES_VERSION,
     diffHash: String(diffHash || ''),
     mappingHash: String(mappingHash || ''),
     mappings: [...(mappings || [])]

@@ -18,8 +18,9 @@ import {
   scoreProjectSuggestion,
 } from './gitlab-risk.mjs'
 import { decryptSecret, encryptSecret } from './secrets.mjs'
-import { EVIDENCE_KINDS, evidencePolicy, gitlabTargetContext } from './evidence.mjs'
+import { EVIDENCE_KINDS, gitlabTargetContext } from './evidence.mjs'
 import {
+  currentEvidenceFingerprints,
   deleteSubjectEvidence,
   ensureGateTarget,
   getSubjectEvidence,
@@ -735,8 +736,21 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     }
   }
 
-  function evidenceTargetContextFor(mr, mappings, repositories) {
+  function mrEvidencePolicy(mr) {
+    const policyLevel = mr.safetyLevel || 'QA'
+    const policy = db.prepare('SELECT * FROM policies WHERE level = ?').get(policyLevel)
+    if (!policy) throw new HttpError(400, `MR 安全等级 ${policyLevel} 没有可用策略`)
+    return { policyLevel, policy }
+  }
+
+  function evidenceTargetContextFor(
+    mr,
+    mappings,
+    repositories,
+    policyInfo = null,
+  ) {
     if (mappings.length === 0) return null
+    const resolvedPolicy = policyInfo || mrEvidencePolicy(mr)
     const primary = mappings.find((item) => item.is_primary) || mappings[0]
     const settings = normalizeProjectSettings(parseJson(primary.settings_json, {}))
     return gitlabTargetContext({
@@ -748,6 +762,8 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
       startSha: mr.startSha,
       sourceBranch: mr.sourceBranch,
       targetBranch: mr.targetBranch,
+      policyLevel: resolvedPolicy.policyLevel,
+      policy: resolvedPolicy.policy,
       diffHash: riskDiffFingerprint(mr),
       mappingHash: mappingHash(mappings),
       mappings,
@@ -1920,7 +1936,8 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
         `主项目“${primary.name}”的本地仓库缺少 MR 当前提交，请管理员刷新仓库后重试`,
       )
     }
-    const context = evidenceTargetContextFor(mr, mappings, repositories)
+    const policyInfo = mrEvidencePolicy(mr)
+    const context = evidenceTargetContextFor(mr, mappings, repositories, policyInfo)
     const target = ensureGateTarget(db, context)
     const primaryProject = db
       .prepare('SELECT * FROM projects WHERE id = ?')
@@ -1931,7 +1948,7 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
       artifactRoot: evidenceArtifactRoot,
       target,
       project: primaryProject,
-      policy: evidencePolicy(),
+      policy: policyInfo.policy,
       kind,
       actorId: ownerId,
       diffProvider: async () => ({
@@ -1947,6 +1964,20 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     }
   }
 
+  function getMrEvidenceArtifact(ownerId, mrId, artifactId) {
+    const row = getOwnedMrRow(ownerId, mrId)
+    const artifact = db
+      .prepare(
+        `
+        SELECT * FROM evidence_artifacts
+        WHERE id = ? AND subject_kind = 'gitlab_mr' AND subject_id = ?
+      `,
+      )
+      .get(Number(artifactId), row.id)
+    if (!artifact) throw new HttpError(404, '证据产物不存在')
+    return artifact
+  }
+
   async function decideMrEvidenceFinding(ownerId, mrId, fingerprint, body) {
     const row = getOwnedMrRow(ownerId, mrId)
     const exists = db
@@ -1959,6 +1990,21 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
       )
       .get(row.id, fingerprint)
     if (!exists) throw new HttpError(404, '门禁证据发现不存在')
+    const mr = getMr(ownerId, row.id)
+    const mappings = confirmedProjectsForMr(row.id)
+    if (mappings.length === 0) {
+      throw new HttpError(409, '尚未确认本地项目映射，请重新运行门禁取证后再处置')
+    }
+    const repositories = await inspectRiskRepositories(mr, mappings)
+    const context = evidenceTargetContextFor(mr, mappings, repositories)
+    const currentFingerprints = currentEvidenceFingerprints(db, {
+      subjectKind: 'gitlab_mr',
+      subjectId: row.id,
+      currentContextHash: context.contextHash,
+    })
+    if (!currentFingerprints.has(fingerprint)) {
+      throw new HttpError(409, '该证据发现不属于当前有效的门禁证据，请重新运行对应门禁后再处置')
+    }
     const status = String(body.status || '')
     if (!['confirmed', 'dismissed', 'fixed', 'reopened'].includes(status)) {
       throw new HttpError(400, '处置状态必须为 confirmed、dismissed、fixed 或 reopened')
@@ -2004,6 +2050,7 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     decideMrRiskFinding,
     getMrEvidence,
     startMrEvidence,
+    getMrEvidenceArtifact,
     decideMrEvidenceFinding,
     createDiscussion,
     replyDiscussion,

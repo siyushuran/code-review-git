@@ -40,7 +40,7 @@ writeFileSync('out/firmware.bin', Buffer.from('0123456789'))
 `,
   'tools/test.mjs': `import { mkdirSync, writeFileSync } from 'node:fs'
 mkdirSync('reports', { recursive: true })
-writeFileSync('reports/coverage.json', JSON.stringify({ line: 96, branch: 96, mcdc: 96 }))
+writeFileSync('reports/coverage.json', JSON.stringify({ line: 50, branch: 50, mcdc: 50 }))
 `,
   'tools/noop.mjs': `console.log('scan command finished without report')
 `,
@@ -106,7 +106,7 @@ function mrDetail() {
     blocking_discussions_resolved: true,
     reviewers: [glUser],
     assignees: [],
-    labels: [],
+    labels: ['ASIL-D'],
     references: { full: 'gc9005/firmware!77' },
     user_notes_count: 0,
     created_at: '2026-12-20T07:30:00.000Z',
@@ -257,6 +257,44 @@ try {
   })
   assert.equal(setup.status, 201)
   const cookie = setup.cookie
+  const fseCreate = await request(
+    'POST',
+    '/api/users',
+    {
+      username: 'fse1',
+      displayName: 'Safety Reviewer',
+      password: 'ReviewPass123!',
+      roles: ['fse'],
+      levels: ['QA'],
+      qualificationExpiry: '2028-12-31',
+    },
+    cookie,
+  )
+  assert.equal(fseCreate.status, 201, JSON.stringify(fseCreate.data))
+  const fseLogin = await request('POST', '/api/auth/login', {
+    username: 'fse1',
+    password: 'ReviewPass123!',
+  })
+  const fseCookie = fseLogin.cookie
+  const otherCreate = await request(
+    'POST',
+    '/api/users',
+    {
+      username: 'other1',
+      displayName: 'Other User',
+      password: 'OtherPass123!',
+      roles: ['developer'],
+      levels: [],
+      qualificationExpiry: '2028-12-31',
+    },
+    cookie,
+  )
+  assert.equal(otherCreate.status, 201, JSON.stringify(otherCreate.data))
+  const otherLogin = await request('POST', '/api/auth/login', {
+    username: 'other1',
+    password: 'OtherPass123!',
+  })
+  const otherCookie = otherLogin.cookie
 
   const projectResponse = await request(
     'POST',
@@ -308,6 +346,26 @@ try {
   assert.equal(reviewResponse.status, 201, JSON.stringify(reviewResponse.data))
   const reviewId = reviewResponse.data.review.id
 
+  await request(
+    'POST',
+    `/api/reviews/${reviewId}/gates/static/run`,
+    undefined,
+    cookie,
+  )
+  const staticGateBeforePolicy = await waitFor(async () => {
+    const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+    const gate = current.data.review.gates.find((item) => item.kind === 'static')
+    return gate && gate.status !== 'running' ? gate : null
+  })
+  assert.equal(staticGateBeforePolicy.status, 'failed')
+  const staticReviewBeforePolicy = (
+    await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
+  ).data.review
+  const staleFindingId = staticReviewBeforePolicy.findings.find(
+    (finding) => finding.severity === 'blocking',
+  )?.id
+  assert.ok(staleFindingId)
+
   const startBuild = await request(
     'POST',
     `/api/reviews/${reviewId}/gates/build/run`,
@@ -324,6 +382,8 @@ try {
   let buildGate = review.gates.find((item) => item.kind === 'build')
   assert.equal(buildGate.fresh, true)
   assert.equal(buildGate.producer, '项目构建命令')
+  assert.match(buildGate.engineVersion, /^gate-engine-/)
+  assert.match(buildGate.staticRulesVersion, /^[a-f0-9]{64}$/)
   assert.match(buildGate.environmentDigest, /^[a-f0-9]{64}$/)
   assert.equal(buildGate.artifacts.length, 1)
   const artifactResponse = await fetch(`${base}${buildGate.artifacts[0].downloadUrl}`, {
@@ -357,6 +417,17 @@ try {
   assert.equal(buildGate.status, 'stale')
   assert.equal(buildGate.fresh, false)
   assert.ok(review.blockers.some((item) => item.includes('证据已过期')))
+  const staleExemption = await request(
+    'POST',
+    `/api/reviews/${reviewId}/exemptions`,
+    {
+      findingId: staleFindingId,
+      reason: '尝试用旧证据申请豁免，应被拒绝',
+      days: 30,
+    },
+    fseCookie,
+  )
+  assert.equal(staleExemption.status, 409, JSON.stringify(staleExemption.data))
   await request('POST', `/api/reviews/${reviewId}/gates/build/run`, undefined, cookie)
   await waitFor(async () => {
     const current = await request('GET', `/api/reviews/${reviewId}`, undefined, cookie)
@@ -426,6 +497,36 @@ try {
   assert.equal(mapResponse.data.evidence.kinds.length, 5)
   assert.ok(mapResponse.data.evidence.kinds.every((item) => item.status === 'not_run'))
 
+  await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/run`,
+    undefined,
+    cookie,
+  )
+  const evidenceStatic = await waitFor(async () => {
+    const current = await request('GET', `/api/gitlab/mrs/${mr.id}/evidence`, undefined, cookie)
+    const item = current.data.evidence.kinds.find((kind) => kind.kind === 'static')
+    return item && item.status === 'failed' && item.fresh ? item : null
+  })
+  const evidenceFingerprint = evidenceStatic.findings.find(
+    (finding) => finding.severity === 'blocking',
+  )?.fingerprint
+  assert.ok(evidenceFingerprint)
+
+  await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/test/run`,
+    undefined,
+    cookie,
+  )
+  const evidenceTest = await waitFor(async () => {
+    const current = await request('GET', `/api/gitlab/mrs/${mr.id}/evidence`, undefined, cookie)
+    const item = current.data.evidence.kinds.find((kind) => kind.kind === 'test')
+    return item && item.status === 'failed' && item.fresh ? item : null
+  })
+  assert.equal(evidenceTest.policyLevel, 'ASIL-D')
+  assert.equal(evidenceTest.details.coverage.line, 50)
+
   const evidenceStart = await request(
     'POST',
     `/api/gitlab/mrs/${mr.id}/evidence/build/run`,
@@ -440,6 +541,29 @@ try {
   })
   assert.equal(evidenceBuild.fresh, true)
   assert.equal(evidenceBuild.artifacts.length, 1)
+  assert.equal(evidenceBuild.policyLevel, 'ASIL-D')
+  const evidenceArtifact = evidenceBuild.artifacts[0]
+  assert.match(
+    evidenceArtifact.downloadUrl,
+    /^\/api\/gitlab\/mrs\/\d+\/evidence\/artifacts\/\d+\/download$/,
+  )
+  const ownArtifact = await fetch(`${base}${evidenceArtifact.downloadUrl}`, {
+    headers: { Cookie: cookie },
+  })
+  assert.equal(ownArtifact.status, 200)
+  const genericArtifact = await fetch(`${base}/api/artifacts/${evidenceArtifact.id}/download`, {
+    headers: { Cookie: cookie },
+  })
+  assert.equal(genericArtifact.status, 404)
+  const foreignScopedArtifact = await fetch(`${base}${evidenceArtifact.downloadUrl}`, {
+    headers: { Cookie: otherCookie },
+  })
+  assert.equal(foreignScopedArtifact.status, 404)
+  const foreignGenericArtifact = await fetch(
+    `${base}/api/artifacts/${evidenceArtifact.id}/download`,
+    { headers: { Cookie: otherCookie } },
+  )
+  assert.equal(foreignGenericArtifact.status, 404)
 
   const combinedMap = await request(
     'PUT',
@@ -456,6 +580,13 @@ try {
   const staleBuild = combinedMap.data.evidence.kinds.find((item) => item.kind === 'build')
   assert.equal(staleBuild.status, 'stale')
   assert.equal(staleBuild.fresh, false)
+  const staleEvidenceDisposition = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/${evidenceFingerprint}/disposition`,
+    { status: 'confirmed', note: '' },
+    cookie,
+  )
+  assert.equal(staleEvidenceDisposition.status, 409, JSON.stringify(staleEvidenceDisposition.data))
   assert.ok(
     app.db
       .prepare("SELECT COUNT(*) AS count FROM evidence_runs WHERE subject_kind = 'gitlab_mr'")

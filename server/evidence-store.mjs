@@ -15,6 +15,13 @@ import {
   stableJson,
 } from './evidence.mjs'
 
+function artifactDownloadUrl(subjectKind, subjectId, artifactId) {
+  if (subjectKind === 'gitlab_mr') {
+    return `/api/gitlab/mrs/${Number(subjectId)}/evidence/artifacts/${Number(artifactId)}/download`
+  }
+  return `/api/artifacts/${Number(artifactId)}/download`
+}
+
 function reviewSettings(project) {
   if (project?.settings && typeof project.settings === 'object') {
     return normalizeProjectSettings(project.settings)
@@ -302,7 +309,11 @@ export function addEvidenceArtifacts(db, run, artifacts) {
       sha256: artifact.sha256,
       size: artifact.size,
       createdAt: timestamp,
-      downloadUrl: `/api/artifacts/${Number(result.lastInsertRowid)}/download`,
+      downloadUrl: artifactDownloadUrl(
+        run.subject_kind,
+        run.subject_id,
+        Number(result.lastInsertRowid),
+      ),
     }
   })
 }
@@ -329,7 +340,8 @@ export function latestEvidenceRuns(db, subjectKind, subjectId) {
              gt.source_commit AS target_source_commit,
              gt.base_commit AS target_base_commit,
              gt.policy_level AS target_policy_level,
-             gt.policy_version AS target_policy_version
+             gt.policy_version AS target_policy_version,
+             gt.context_json AS target_context_json
       FROM evidence_runs er
       JOIN gate_targets gt ON gt.id = er.target_id
       WHERE er.subject_kind = ? AND er.subject_id = ?
@@ -343,6 +355,32 @@ export function latestEvidenceRuns(db, subjectKind, subjectId) {
     `,
     )
     .all(subjectKind, subjectId)
+}
+
+export function currentEvidenceRuns(
+  db,
+  { subjectKind, subjectId, currentContextHash },
+) {
+  return latestEvidenceRuns(db, subjectKind, subjectId).filter(
+    (row) => row.target_context_hash === currentContextHash && row.status !== 'running',
+  )
+}
+
+export function currentEvidenceFingerprints(
+  db,
+  { subjectKind, subjectId, currentContextHash },
+) {
+  const fingerprints = new Set()
+  for (const run of currentEvidenceRuns(db, {
+    subjectKind,
+    subjectId,
+    currentContextHash,
+  })) {
+    for (const finding of findingsForRun(db, run.id)) {
+      fingerprints.add(finding.fingerprint)
+    }
+  }
+  return fingerprints
 }
 
 export function subjectDispositionMap(db, subjectKind, subjectId, now = nowIso()) {
@@ -440,7 +478,7 @@ export function artifactsForRun(db, runId) {
       sha256: row.sha256,
       size: row.size,
       createdAt: row.created_at,
-      downloadUrl: `/api/artifacts/${row.id}/download`,
+      downloadUrl: artifactDownloadUrl(row.subject_kind, row.subject_id, row.id),
     }))
 }
 
@@ -450,8 +488,16 @@ export function serializeEvidenceRun(
   { currentContextHash, dispositions, includeDetails = true },
 ) {
   const fresh = Boolean(currentContextHash) && row.target_context_hash === currentContextHash
-  const status = fresh ? row.status : row.status === 'not_run' ? 'not_run' : 'stale'
+  const status =
+    row.status === 'not_run'
+      ? 'not_run'
+      : fresh
+        ? row.status
+        : row.status === 'running'
+          ? 'running'
+          : 'stale'
   const details = parseJson(row.details_json, {})
+  const targetContext = parseJson(row.target_context_json, {})
   return {
     id: row.id,
     runId: row.id,
@@ -461,6 +507,8 @@ export function serializeEvidenceRun(
     baseCommit: row.target_base_commit || '',
     policyLevel: row.target_policy_level || '',
     policyVersion: row.target_policy_version || '',
+    engineVersion: targetContext.engineVersion || '',
+    staticRulesVersion: targetContext.staticRulesVersion || '',
     kind: row.gate_kind,
     label: EVIDENCE_LABELS[row.gate_kind] || row.gate_kind,
     status,

@@ -68,7 +68,7 @@ npm start
 2. 复制整个 `data/`，不要在服务运行时只复制主 DB 文件。
 3. 恢复时放回同一数据目录并确认运行账户权限。
 
-数据库迁移在 `initDatabase()` 启动时幂等执行。迁移风险分析表时会重建旧表、保留快照 ID/结果/处置，旧快照 subject 标记为 legacy，不会继续显示为当前有效。旧版门禁运行、发现、产物和豁免会复制到统一的 `gate_targets` / `evidence_runs` / `evidence_findings` / `evidence_artifacts` / `finding_dispositions`，旧表保留用于追溯；旧 GitLab 风险处置迁移后按主体与指纹继续生效，迁移后检查外键。
+数据库迁移在 `initDatabase()` 启动时幂等执行。迁移风险分析表时会重建旧表、保留快照 ID/结果/处置，旧快照 subject 标记为 legacy，不会继续显示为当前有效。旧版门禁运行、发现、产物和豁免会复制到统一的 `gate_targets` / `evidence_runs` / `evidence_findings` / `evidence_artifacts` / `finding_dispositions`，旧表保留用于追溯；旧门禁目标的上下文哈希强制带 `legacy:` 前缀，因此升级前运行不能冒充当前策略/设置下的有效证据。旧 GitLab 风险处置迁移后按主体与指纹继续生效，迁移后检查外键。启动时若发现上次进程遗留的 `running` 证据，会标记为 `failed` 并写审计，避免永久阻塞重跑。
 
 ## 自动化验证
 
@@ -83,9 +83,10 @@ node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 
 1. `server/tests/integration.mjs`：临时 Git 仓库、GCC 构建/测试、覆盖率、SARIF、资源预算、豁免、产物、哈希审计、引用漂移。
 2. `server/tests/evidence.mjs`：统一 `GateTarget`/Evidence 持久化、策略变化后过期与重跑、`missing_report`/`missing_metrics` 区分、原始报告 SHA-256、GitLab MR 手动取证与映射变化过期、修复后重开。
-3. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
-4. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
-5. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
+3. `server/tests/evidence-migration.mjs`：旧门禁迁移标记 `legacy`/过期、运行中证据跨重启回收、审计链和外键。
+4. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
+5. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
+6. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
 
 UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、五类门禁证据面板、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
 
@@ -99,6 +100,8 @@ UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifact
 | 自动映射不正确 | 映射只是建议；核对项目 `origin`、MR 项目路径后人工调整顺序或项目 |
 | 分析显示过期 | Diff/基线、映射/修订、动态内存策略、规则版本或仓库提交可用状态发生变化；按提示重新分析 |
 | 证据显示过期 | 项目映射、仓库状态、MR 提交/基线/Diff、策略版本或门禁设置变化；旧证据只保留追溯，需要重新运行 |
+| 证据产物下载 404 | GitLab MR 产物必须使用会话账户对应 MR 的 `/evidence/artifacts/:artifactId/download` 地址；跨账户或通用 `/api/artifacts` 访问会拒绝 |
+| 证据处置返回 409 | 该发现不属于当前上下文最新有效运行（可能映射、策略或提交已变化）；重新运行对应门禁后再处置 |
 | 本地仓库缺少提交 | 风险页提示处由管理员点击“拉取提交并重新分析”（只 fetch 当前 MR 已确认仓库后再分析），或在外部安全拉取；风险分析本身只读，不会自动 fetch |
 | 关联仓库没有引用 | 确认填写的是该仓库自己的提交；跨仓命中只作为同名候选，不会冒充真实依赖 |
 | 门禁失败 | 查看证据运行的 `status`、`output/details`、原始报告路径与 SHA-256、超时、退出码、产物与策略阈值；`not_configured`/`missing_report`/`missing_metrics`/`stale` 都不会算通过 |
