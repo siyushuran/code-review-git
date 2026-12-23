@@ -20,11 +20,15 @@ import {
 import { decryptSecret, encryptSecret } from './secrets.mjs'
 import { EVIDENCE_KINDS, gitlabTargetContext } from './evidence.mjs'
 import {
+  EVIDENCE_FINDINGS_EMBEDDED_LIMIT,
+  EVIDENCE_FINDINGS_MAX_PAGE_SIZE,
   currentEvidenceFingerprints,
   deleteSubjectEvidence,
   ensureGateTarget,
+  findingsPageForRun,
   getSubjectEvidence,
   reopenFixedDispositions,
+  serializeEvidenceFinding,
   subjectDispositionMap,
   upsertDisposition,
 } from './evidence-store.mjs'
@@ -1911,6 +1915,51 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     }
   }
 
+  function getMrEvidenceFindings(ownerId, mrId, kind, options = {}) {
+    if (!EVIDENCE_KINDS.includes(kind)) {
+      throw new HttpError(400, `未知门禁类型：${kind}`)
+    }
+    const row = getOwnedMrRow(ownerId, mrId)
+    const runId = Number(options.runId)
+    if (!Number.isInteger(runId) || runId <= 0) {
+      throw new HttpError(400, 'runId 必须是正整数')
+    }
+    const offset = Number(options.offset ?? 0)
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new HttpError(400, 'offset 必须是非负整数')
+    }
+    const limit = Number(options.limit ?? EVIDENCE_FINDINGS_EMBEDDED_LIMIT)
+    if (!Number.isInteger(limit) || limit < 1 || limit > EVIDENCE_FINDINGS_MAX_PAGE_SIZE) {
+      throw new HttpError(400, `limit 必须是 1-${EVIDENCE_FINDINGS_MAX_PAGE_SIZE} 的整数`)
+    }
+    const run = db
+      .prepare(
+        `
+        SELECT * FROM evidence_runs
+        WHERE id = ? AND subject_kind = 'gitlab_mr' AND subject_id = ? AND gate_kind = ?
+      `,
+      )
+      .get(runId, row.id, kind)
+    if (!run) throw new HttpError(404, '门禁证据运行不存在')
+    const page = findingsPageForRun(db, run.id, { offset, limit })
+    const dispositions = subjectDispositionMap(db, 'gitlab_mr', row.id)
+    return {
+      runId: run.id,
+      kind,
+      targetContextHash: run.target_context_hash || '',
+      findings: page.rows.map((finding) =>
+        serializeEvidenceFinding(finding, dispositions.get(finding.fingerprint) || null),
+      ),
+      findingsTotal: page.counts.total,
+      findingCounts: page.counts,
+      findingsWindow: {
+        offset: page.offset,
+        limit: page.limit,
+        hasMore: page.hasMore,
+      },
+    }
+  }
+
   async function startMrEvidence(ownerId, mrId, kind) {
     if (!EVIDENCE_KINDS.includes(kind)) {
       throw new HttpError(400, `未知门禁类型：${kind}`)
@@ -2049,6 +2098,7 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     refreshMrRepositories,
     decideMrRiskFinding,
     getMrEvidence,
+    getMrEvidenceFindings,
     startMrEvidence,
     getMrEvidenceArtifact,
     decideMrEvidenceFinding,

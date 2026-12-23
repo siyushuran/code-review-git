@@ -513,6 +513,106 @@ try {
   )?.fingerprint
   assert.ok(evidenceFingerprint)
 
+  const staticRun = app.db
+    .prepare('SELECT * FROM evidence_runs WHERE id = ?')
+    .get(evidenceStatic.runId)
+  const insertBulkFinding = app.db.prepare(
+    `
+    INSERT INTO evidence_findings (
+      run_id, target_id, subject_kind, subject_id, file_path, line, rule_id,
+      category, severity, message, tool, fingerprint, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  )
+  for (let index = 0; index < 45; index += 1) {
+    insertBulkFinding.run(
+      staticRun.id,
+      staticRun.target_id,
+      staticRun.subject_kind,
+      staticRun.subject_id,
+      `src/bulk-${String(index).padStart(2, '0')}.c`,
+      100 + index,
+      `BULK-${index}`,
+      '外部规范扫描',
+      index % 3 === 0 ? 'blocking' : 'advisory',
+      `批量发现 ${index}`,
+      'Fixture Scanner',
+      `bulk-fingerprint-${index}`,
+      staticRun.finished_at || staticRun.started_at,
+    )
+  }
+  const expectedBulkTotal = evidenceStatic.findingsTotal + 45
+  const bulkEvidence = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence`,
+    undefined,
+    cookie,
+  )
+  assert.equal(bulkEvidence.status, 200)
+  assert.ok(Buffer.byteLength(JSON.stringify(bulkEvidence.data)) < 100_000)
+  const bulkStatic = bulkEvidence.data.evidence.kinds.find((item) => item.kind === 'static')
+  assert.equal(bulkStatic.findings.length, 20)
+  assert.equal(bulkStatic.findingsTotal, expectedBulkTotal)
+  assert.equal(bulkStatic.findingCounts.total, expectedBulkTotal)
+  assert.equal(bulkStatic.findingsWindow.limit, 20)
+  assert.equal(bulkStatic.findingsWindow.hasMore, true)
+
+  const firstPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings?runId=${staticRun.id}&offset=0&limit=15`,
+    undefined,
+    cookie,
+  )
+  assert.equal(firstPage.status, 200, JSON.stringify(firstPage.data))
+  assert.equal(firstPage.data.findings.length, 15)
+  assert.equal(firstPage.data.findingsTotal, expectedBulkTotal)
+  assert.equal(firstPage.data.findingsWindow.offset, 0)
+  assert.equal(firstPage.data.findingsWindow.hasMore, true)
+  assert.deepEqual(
+    firstPage.data.findings.map((finding) => finding.fingerprint),
+    bulkStatic.findings.slice(0, 15).map((finding) => finding.fingerprint),
+  )
+  const secondPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings?runId=${staticRun.id}&offset=15&limit=15`,
+    undefined,
+    cookie,
+  )
+  assert.equal(secondPage.status, 200)
+  assert.equal(secondPage.data.findings.length, 15)
+  assert.equal(secondPage.data.findingsWindow.offset, 15)
+  const lastOffset = Math.max(0, expectedBulkTotal - 5)
+  const lastPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings?runId=${staticRun.id}&offset=${lastOffset}&limit=15`,
+    undefined,
+    cookie,
+  )
+  assert.equal(lastPage.status, 200)
+  assert.equal(lastPage.data.findings.length, 5)
+  assert.equal(lastPage.data.findingsWindow.hasMore, false)
+  const foreignPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings?runId=${staticRun.id}`,
+    undefined,
+    otherCookie,
+  )
+  assert.equal(foreignPage.status, 404)
+  const invalidRunPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings`,
+    undefined,
+    cookie,
+  )
+  assert.equal(invalidRunPage.status, 400)
+  const oversizedPage = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/static/findings?runId=${staticRun.id}&limit=101`,
+    undefined,
+    cookie,
+  )
+  assert.equal(oversizedPage.status, 400)
+
   await request(
     'POST',
     `/api/gitlab/mrs/${mr.id}/evidence/test/run`,

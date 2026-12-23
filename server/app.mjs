@@ -931,6 +931,28 @@ export function createApplication(options = {}) {
   addRoute(
     routes,
     'GET',
+    '/api/gitlab/mrs/:id/evidence/:kind/findings',
+    (ctx) => {
+      const runId = ctx.url.searchParams.get('runId')
+      const offset = ctx.url.searchParams.get('offset')
+      const limit = ctx.url.searchParams.get('limit')
+      const result = gitlabService.getMrEvidenceFindings(
+        ctx.user.id,
+        Number(ctx.params.id),
+        ctx.params.kind,
+        {
+          runId: runId === null ? undefined : Number(runId),
+          offset: offset === null ? 0 : Number(offset),
+          limit: limit === null ? undefined : Number(limit),
+        },
+      )
+      sendJson(ctx.res, 200, result)
+    },
+  )
+
+  addRoute(
+    routes,
+    'GET',
     '/api/gitlab/mrs/:id/evidence/artifacts/:artifactId/download',
     (ctx) => {
       const artifact = gitlabService.getMrEvidenceArtifact(

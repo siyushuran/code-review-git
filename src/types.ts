@@ -694,6 +694,59 @@ export interface EvidenceFinding {
   disposition?: GitLabRiskDisposition | null
 }
 
+export interface EvidenceFindingCounts {
+  total: number
+  blocking: number
+  advisory: number
+}
+
+export interface EvidenceFindingsWindow {
+  offset: number
+  limit: number
+  hasMore: boolean
+}
+
+export interface EvidenceFindingsPage {
+  runId: number
+  kind: string
+  targetContextHash: string
+  findings: EvidenceFinding[]
+  findingsTotal: number
+  findingCounts: EvidenceFindingCounts
+  findingsWindow: EvidenceFindingsWindow
+}
+
+export interface EvidenceScanScope {
+  scope: 'changed-units' | 'impacted-units' | 'full' | 'tool-defined' | string
+  targets: number | null
+  projectUnits: number | null
+  dependencyGraph: string
+  fallbackReason: string
+}
+
+export interface EvidenceScanComparison {
+  baseline: EvidenceFindingCounts
+  source: EvidenceFindingCounts
+  introduced: EvidenceFindingCounts
+  legacy: EvidenceFindingCounts
+  resolved: EvidenceFindingCounts
+}
+
+export interface EvidenceRunDetails {
+  scanScope?: EvidenceScanScope
+  comparison?: EvidenceScanComparison
+  baseline?: {
+    exitCode?: number
+    timedOut?: boolean
+    rawReportPath?: string
+    rawReportSha256?: string
+    parseError?: string | null
+    missingReport?: boolean
+    error?: string
+  }
+  [key: string]: unknown
+}
+
 export interface EvidenceRun {
   kind: string
   label: string
@@ -711,7 +764,7 @@ export interface EvidenceRun {
   engineVersion?: string
   staticRulesVersion?: string
   output?: string
-  details?: Record<string, unknown>
+  details?: EvidenceRunDetails
   producer?: string
   toolVersion?: string
   command?: string
@@ -722,6 +775,9 @@ export interface EvidenceRun {
   startedAt?: string
   finishedAt?: string | null
   durationMs?: number | null
+  findingsTotal: number
+  findingCounts: EvidenceFindingCounts
+  findingsWindow: EvidenceFindingsWindow
   findings: EvidenceFinding[]
   artifacts: GateArtifact[]
 }

@@ -1,6 +1,6 @@
 # 架构与数据模型
 
-更新日期：2026-12-22
+更新日期：2026-12-23
 
 ## 运行形态
 
@@ -75,9 +75,24 @@ MR + 已确认项目映射
   -> finding_dispositions(subject_kind, subject_id, fingerprint)
 ```
 
-`review` 与 `gitlab_mr` 共用 `startGateExecution()` 和同一套五类门禁执行器。GitLab MR 取证只在主项目临时检出 `head SHA`，Diff 取自已缓存 MR；运行前要求主仓库可读且提交存在，不会为取证自动 fetch，也不会回写 GitLab。MR 策略按标签推断的安全等级选择（缺少等级时用 QA），策略版本进入上下文；不会再用零阈值伪策略冒充策略判定。旧运行不删除，目标上下文变化即由读取层标为 `stale`。
+`review` 与 `gitlab_mr` 共用 `startGateExecution()` 和同一套五类门禁执行器。GitLab MR 取证在主项目临时检出 `head SHA`，Diff 取自已缓存 MR；外部扫描还会在独立临时检出读取基线提交，两个检出退出后都删除，不移动源仓库引用、不回写 GitLab。运行前要求主仓库可读且提交存在，不会向源仓库自动 fetch。MR 策略按标签推断的安全等级选择（缺少等级时用 QA），策略版本进入上下文；不会再用零阈值伪策略冒充策略判定。旧运行不删除，目标上下文变化即由读取层标为 `stale`。
+
+临时 clone 不复制源仓库的远程跟踪引用；若待检提交只存在于这些引用中，clone 后需从源仓库按完整提交 SHA 补齐对象，再执行 detached checkout。补齐只写入临时 clone，不移动源仓库的分支或引用。
 
 `evidence_runs` 记录 `producer`、`tool_version`、`command`、`environment_json`、`environment_digest`、`raw_report_path`、`raw_report_sha256`、`details_json`、开始/结束时间和状态。外部命令未上报工具版本时留空，不伪造版本；当前环境摘要覆盖运行时、平台、架构、命令、超时与隔离检出标识，尚不包含编译器/SDK/镜像指纹。
+
+SARIF 中的仓库相对路径、绝对路径和 `file:` URI 在入库前统一换算为隔离检出内的相对路径；Parasoft C/C++test 的 `file://<host>/<drive>:/...` 形式也按该规则归一化。检出外部的诊断路径不会被当作仓库变更文件。
+
+证据查询不返回无界发现列表：`getMrEvidence()` 等聚合响应中的每个 `evidence_run` 最多携带前 20 条发现，并附带 `findingsTotal`、`findingCounts` 与 `findingsWindow`；完整发现通过按 `runId` 分页的只读接口读取，单页最多 100 条。页面在发现数超过 6 时默认折叠，展开后按 20 条分页并替换当前页 DOM，避免把数万条发现一次序列化、传回并挂载成 React 节点。旧运行与全部发现仍保留在 SQLite 中，不通过删除历史数据解决卡顿。
+
+### 外部扫描的变更归因
+
+外部 `scan` 门禁在源提交与目标分支基线提交上使用同一工具、命令和规则配置分别生成 SARIF，再按稳定指纹比较：
+
+- 指纹由工具、规则、仓库相对路径、消息与重复出现序号组成，不包含行号；行号移位仍视为同一条发现，基线中的建议项在源提交升级为强制项时归为本次新增。
+- 只有本次新增的发现写入 `evidence_findings`、参与未豁免强制计数、人工处置与修复后重开。与基线同指纹的存量项只计入 `details.comparison.legacy`，不阻断当前评审；`introduced`、`baseline`、`source`、`resolved` 计数和基线报告 SHA-256 一并保存。
+- 任一扫描超时、退出码非 0、SARIF 缺失/解析失败、工具名不一致或基线提交不可用时，状态为 `failed` 或 `missing_report`，不会把不完整比较当成通过，也不会把源报告全部计为本次新增。
+- IAR/Parasoft MISRA 扫描仅在 C/C++ 源文件变更时扫描变更翻译单元；头文件变更时从 IAR 生成的 `compile_commands.json` 与 `.ninja_deps` 构造包含依赖并选取受影响的翻译单元。依赖记录缺失/过期、头文件删除/重命名、IAR `.ewp` 工程配置变化或编译数据库缺项时回退扫描 BDF 全部翻译单元，并在扫描计划与 `details.scanScope` 记录范围及回退原因。基线扫描沿用源扫描计划中的同一翻译单元清单。
 
 ### 4. 本地评审门禁
 
@@ -149,7 +164,7 @@ review(source_commit, merge_base)
 | GitLab 连接 | `GET/POST /api/gitlab/connections`、`PUT/DELETE .../:id`、`POST .../:id/sync` |
 | GitLab MR | `GET /api/gitlab/mrs`、`GET/POST /api/gitlab/mrs/:id/...` 同步、评论、回复、解决、总评、批准 |
 | MR 风险 | `GET .../:id/risk`、`PUT .../:id/projects`、`POST .../:id/risk/analyze`、`POST .../:id/risk/refresh-repositories`（管理员）、`POST .../findings/:fingerprint/disposition` |
-| MR 门禁证据 | `GET /api/gitlab/mrs/:id/evidence`、`POST .../:id/evidence/:kind/run`、`POST .../:id/evidence/findings/:fingerprint/disposition`、`GET .../:id/evidence/artifacts/:artifactId/download`（连接所有者） |
+| MR 门禁证据 | `GET /api/gitlab/mrs/:id/evidence`（每类内嵌前 20 条）、`GET .../:id/evidence/:kind/findings?runId=&offset=&limit=`（分页，单页最多 100）、`POST .../:id/evidence/:kind/run`、`POST .../:id/evidence/findings/:fingerprint/disposition`、`GET .../:id/evidence/artifacts/:artifactId/download`（连接所有者） |
 
 ## 数据模型
 

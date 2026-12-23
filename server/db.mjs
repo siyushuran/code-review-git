@@ -657,6 +657,7 @@ export function initDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_evidence_runs_subject ON evidence_runs(subject_kind, subject_id, gate_kind, id);
     CREATE INDEX IF NOT EXISTS idx_evidence_runs_target ON evidence_runs(target_id, gate_kind, id);
     CREATE INDEX IF NOT EXISTS idx_evidence_findings_run ON evidence_findings(run_id, id);
+    CREATE INDEX IF NOT EXISTS idx_evidence_findings_run_path ON evidence_findings(run_id, file_path, line, id);
     CREATE INDEX IF NOT EXISTS idx_evidence_findings_subject ON evidence_findings(subject_kind, subject_id, fingerprint);
     CREATE INDEX IF NOT EXISTS idx_evidence_artifacts_run ON evidence_artifacts(run_id, id);
     CREATE INDEX IF NOT EXISTS idx_finding_dispositions_subject ON finding_dispositions(subject_kind, subject_id);

@@ -372,6 +372,77 @@ try {
   await page.getByRole('heading', { name: '运行时门禁证据' }).waitFor()
   assert.equal(await page.locator('.evidence-item').count(), 5)
   assert.match(await page.locator('.gitlab-risk-evidence').innerText(), /0\/5 当前有效/)
+  const bulkFindings = Array.from({ length: 45 }, (_, index) => ({
+    id: 8000 + index,
+    runId: 9001,
+    filePath: `src/bulk-${String(index).padStart(2, '0')}.c`,
+    line: 100 + index,
+    ruleId: `BULK-RULE-${index}`,
+    category: '外部规范扫描',
+    severity: index % 3 === 0 ? 'blocking' : 'advisory',
+    message: `批量发现 ${index}`,
+    tool: 'Fixture Scanner',
+    fingerprint: `fixture-bulk-${index}`,
+    disposition: null,
+  }))
+  const interceptMrApi = async (route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() === 'GET' && /\/evidence\/[^/]+\/findings$/.test(url.pathname)) {
+      const offset = Number(url.searchParams.get('offset') || 0)
+      const limit = Number(url.searchParams.get('limit') || 20)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          runId: 9001,
+          kind: 'scan',
+          targetContextHash: 'fixture-context',
+          findings: bulkFindings.slice(offset, offset + limit),
+          findingsTotal: bulkFindings.length,
+          findingCounts: { total: 45, blocking: 15, advisory: 30 },
+          findingsWindow: {
+            offset,
+            limit,
+            hasMore: offset + limit < bulkFindings.length,
+          },
+        }),
+      })
+      return
+    }
+    const response = await route.fetch()
+    const data = await response.json()
+    const scan = data?.evidence?.kinds?.find((item) => item.kind === 'scan')
+    if (!scan) return route.fulfill({ response })
+    scan.status = 'passed'
+    scan.recordedStatus = 'passed'
+    scan.fresh = true
+    scan.runId = 9001
+    scan.summary = '外部扫描通过 · 本次新增建议 1 项（存量强制 12 项不阻断）'
+    scan.details = {
+      scanScope: {
+        scope: 'impacted-units',
+        targets: 5,
+        projectUnits: 244,
+        dependencyGraph: 'ninja-deps',
+        fallbackReason: '',
+      },
+      comparison: {
+        baseline: { total: 40, blocking: 12, advisory: 28 },
+        source: { total: 41, blocking: 12, advisory: 29 },
+        introduced: { total: 1, blocking: 0, advisory: 1 },
+        legacy: { total: 40, blocking: 12, advisory: 28 },
+        resolved: { total: 0, blocking: 0, advisory: 0 },
+      },
+    }
+    scan.findingsTotal = bulkFindings.length
+    scan.findingCounts = { total: 45, blocking: 15, advisory: 30 }
+    scan.findingsWindow = { offset: 0, limit: 20, hasMore: true }
+    scan.findings = bulkFindings.slice(0, 20)
+    scan.artifacts = scan.artifacts || []
+    await route.fulfill({ response, body: JSON.stringify(data) })
+  }
+  await page.route('**/api/gitlab/mrs/**', interceptMrApi)
   await page.getByRole('button', { name: /确认 1 个项目映射/ }).click()
   await page.locator('.toast-item').filter({ hasText: '本地项目映射已确认' }).waitFor()
   await page.getByRole('button', { name: '分析当前提交' }).click()
@@ -401,7 +472,24 @@ try {
     .waitFor()
   await page.getByRole('button', { name: '确认需要关注' }).first().click()
   await page.getByText('已确认存在风险').first().waitFor()
+  const evidenceText = await page.locator('.gitlab-risk-evidence').innerText()
+  assert.match(evidenceText, /1\/5 当前有效/)
+  assert.match(evidenceText, /本次新增\s+0\s+强制\s+\/\s+1\s+建议/)
+  assert.match(evidenceText, /存量\s+12\s+强制\s+\/\s+28\s+建议（不阻断）/)
+  assert.match(evidenceText, /范围\s+头文件影响范围\s+·\s+5\s+个翻译单元/)
+  assert.match(evidenceText, /发现\s+45\s+项\s+·\s+强制\s+15\s+\/\s+建议\s+30/)
+  assert.equal(await page.locator('.evidence-finding').count(), 0)
+  await page.getByRole('button', { name: /查看发现（45）/ }).click()
+  await page.locator('.evidence-finding').first().waitFor()
+  assert.equal(await page.locator('.evidence-finding').count(), 20)
+  await page.getByText(/第 1 \/ 3 页/).waitFor()
+  await page.getByRole('button', { name: /下一页/ }).click()
+  await page.getByText(/第 2 \/ 3 页/).waitFor()
+  assert.equal(await page.locator('.evidence-finding').count(), 20)
+  await page.getByRole('button', { name: /收起发现/ }).click()
+  assert.equal(await page.locator('.evidence-finding').count(), 0)
   await shot('real-gitlab-detail-risk')
+  await page.unroute('**/api/gitlab/mrs/**', interceptMrApi)
   await page.getByRole('tab', { name: /代码变更/ }).click()
   await page.locator('.gitlab-thread').filter({ hasText: '已有讨论' }).waitFor()
   await page.getByRole('button', { name: '在 GitLab 批准' }).waitFor()

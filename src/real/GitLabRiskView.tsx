@@ -2,6 +2,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Circle,
   Clock3,
   Download,
@@ -15,8 +17,10 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { api, errorMessage } from '../api'
 import type {
   EvidenceFinding,
+  EvidenceFindingsPage,
   GitLabEvidence,
   GitLabMr,
   GitLabRiskContext,
@@ -479,6 +483,7 @@ export default function GitLabRiskView({
 
         {risk.evidence && (
           <EvidencePanel
+            mrId={mr.id}
             evidence={risk.evidence}
             mappingConfirmed={risk.mapping.confirmed && !mappingDirty}
             busy={busy}
@@ -705,13 +710,24 @@ const EVIDENCE_STATUS_TONE: Record<
   stale: 'amber',
 }
 
+const SCAN_SCOPE_LABEL: Record<string, string> = {
+  'changed-units': '仅变更翻译单元',
+  'impacted-units': '头文件影响范围',
+  full: '全量回退',
+  'tool-defined': '工具自定义范围',
+}
+
+const AUTO_EXPAND_FINDINGS = 6
+
 function EvidencePanel({
+  mrId,
   evidence,
   mappingConfirmed,
   busy,
   onRunEvidence,
   onDisposition,
 }: {
+  mrId: number
   evidence: GitLabEvidence
   mappingConfirmed: boolean
   busy: string
@@ -747,6 +763,8 @@ function EvidencePanel({
         {evidence.kinds.map((item) => {
           const running = item.status === 'running'
           const loading = busy === `evidence:${item.kind}`
+          const comparison = item.details?.comparison
+          const scanScope = item.details?.scanScope
           const disabled =
             !mappingConfirmed ||
             running ||
@@ -809,6 +827,28 @@ function EvidencePanel({
                   </span>
                 )}
               </div>
+              {item.kind === 'scan' && comparison && (
+                <div className="evidence-comparison">
+                  <span
+                    className={
+                      comparison.introduced.blocking > 0 ? 'comparison-introduced' : undefined
+                    }
+                  >
+                    本次新增 <strong>{comparison.introduced.blocking}</strong> 强制 /{' '}
+                    {comparison.introduced.advisory} 建议
+                  </span>
+                  <span>
+                    存量 <strong>{comparison.legacy.blocking}</strong> 强制 /{' '}
+                    {comparison.legacy.advisory} 建议（不阻断）
+                  </span>
+                  {scanScope && (
+                    <span title={scanScope.fallbackReason || scanScope.dependencyGraph || ''}>
+                      范围 {SCAN_SCOPE_LABEL[scanScope.scope] || scanScope.scope}
+                      {scanScope.targets !== null ? ` · ${scanScope.targets} 个翻译单元` : ''}
+                    </span>
+                  )}
+                </div>
+              )}
               {item.runId !== null && !item.fresh && item.status !== 'stale' && (
                 <div className="evidence-stale-note">
                   输入已变化，旧证据仅保留追溯。
@@ -829,24 +869,144 @@ function EvidencePanel({
                   ))}
                 </div>
               )}
-              {item.findings.length > 0 && (
-                <div className="evidence-findings">
-                  {item.findings.map((finding) => (
-                    <EvidenceFindingRow
-                      key={finding.fingerprint}
-                      finding={finding}
-                      current={item.fresh && item.status !== 'running'}
-                      busy={busy}
-                      onDisposition={onDisposition}
-                    />
-                  ))}
-                </div>
+              {(item.findingsTotal ?? item.findings.length) > 0 && (
+                <EvidenceFindings
+                  key={`${item.kind}:${item.runId ?? ''}:${item.targetContextHash || ''}`}
+                  mrId={mrId}
+                  item={item}
+                  current={item.fresh && item.status !== 'running'}
+                  busy={busy}
+                  onDisposition={onDisposition}
+                />
               )}
             </article>
           )
         })}
       </div>
     </section>
+  )
+}
+
+function EvidenceFindings({
+  mrId,
+  item,
+  current,
+  busy,
+  onDisposition,
+}: {
+  mrId: number
+  item: GitLabEvidence['kinds'][number]
+  current: boolean
+  busy: string
+  onDisposition: (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => Promise<void>
+}) {
+  const total = item.findingsTotal ?? item.findings.length
+  const limit = item.findingsWindow?.limit || Math.max(1, item.findings.length)
+  const pageCount = Math.max(1, Math.ceil(total / limit))
+  const [expanded, setExpanded] = useState(total <= AUTO_EXPAND_FINDINGS)
+  const [offset, setOffset] = useState(0)
+  const [pageFindings, setPageFindings] = useState<EvidenceFinding[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const findings = offset === 0 ? item.findings : pageFindings || []
+
+  const loadPage = async (nextOffset: number) => {
+    if (nextOffset === 0) {
+      setOffset(0)
+      setPageFindings(null)
+      setError('')
+      return
+    }
+    if (item.runId === null || loading) return
+    setLoading(true)
+    setError('')
+    try {
+      const page = await api<EvidenceFindingsPage>(
+        `/api/gitlab/mrs/${mrId}/evidence/${item.kind}/findings?runId=${item.runId}&offset=${nextOffset}&limit=${limit}`,
+      )
+      setPageFindings(page.findings)
+      setOffset(page.findingsWindow.offset)
+    } catch (loadError) {
+      setError(errorMessage(loadError))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const applyDisposition = async (
+    fingerprint: string,
+    status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
+    note: string,
+  ) => {
+    await onDisposition(fingerprint, status, note)
+    if (offset > 0) await loadPage(offset)
+  }
+
+  if (total === 0) return null
+  const pageNumber = Math.floor(offset / limit) + 1
+  const hasNextPage = offset + findings.length < total
+  return (
+    <div className="evidence-findings">
+      <div className="evidence-findings-toolbar">
+        <span>
+          发现 {total} 项
+          {item.findingCounts?.total > 0
+            ? ` · 强制 ${item.findingCounts.blocking} / 建议 ${item.findingCounts.advisory}`
+            : ''}
+        </span>
+        {total > AUTO_EXPAND_FINDINGS && (
+          <Button variant="ghost" size="sm" onClick={() => setExpanded((value) => !value)}>
+            {expanded ? '收起发现' : `查看发现（${total}）`}
+          </Button>
+        )}
+      </div>
+      {expanded && (
+        <>
+          {loading && <div className="evidence-findings-status">正在读取…</div>}
+          {error && <div className="evidence-findings-status error">{error}</div>}
+          <div className="evidence-finding-list">
+            {findings.map((finding) => (
+              <EvidenceFindingRow
+                key={finding.fingerprint}
+                finding={finding}
+                current={current}
+                busy={busy}
+                onDisposition={applyDisposition}
+              />
+            ))}
+          </div>
+          {pageCount > 1 && (
+            <div className="evidence-findings-pager">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={ChevronLeft}
+                disabled={loading || offset === 0}
+                onClick={() => void loadPage(Math.max(0, offset - limit))}
+              >
+                上一页
+              </Button>
+              <span>
+                第 {pageNumber} / {pageCount} 页
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={ChevronRight}
+                disabled={loading || !hasNextPage}
+                onClick={() => void loadPage(offset + limit)}
+              >
+                下一页
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   )
 }
 
