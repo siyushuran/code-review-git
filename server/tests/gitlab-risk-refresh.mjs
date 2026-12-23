@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createApplication } from '../app.mjs'
+import { withCheckout } from '../git.mjs'
 
 const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'stackgate-risk-refresh-test-'))
 const remoteDir = path.join(tempRoot, 'remote.git')
@@ -241,6 +242,10 @@ try {
     spawnSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: localDir }).status,
     0,
   )
+  const checkedOutSource = await withCheckout(localDir, headSha, async (checkout) =>
+    readFileSync(path.join(checkout, sourcePath), 'utf8'),
+  )
+  assert.equal(checkedOutSource, featureSource)
 
   console.log(
     JSON.stringify({

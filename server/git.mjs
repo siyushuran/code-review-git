@@ -385,19 +385,32 @@ export async function getReviewDiff(location, baseCommit, sourceCommit) {
 }
 
 export async function withCheckout(location, commit, callback) {
+  const commitId = String(commit ?? '').trim()
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commitId)) {
+    throw new HttpError(400, '检出提交无效：需要完整的提交 SHA')
+  }
   const root = path.join(os.tmpdir(), 'stackgate-checkouts')
   await mkdir(root, { recursive: true })
   const directory = path.join(root, `sg-${randomUUID()}`)
   try {
     const clone = await runProcess(
       'git',
-      ['clone', '--quiet', '--no-checkout', '--shared', location, directory],
+      ['clone', '--quiet', '--no-checkout', '--no-local', location, directory],
       { timeoutMs: 120_000 },
     )
     if (clone.code !== 0) {
       throw new HttpError(500, `创建临时检出失败：${(clone.stderr || clone.stdout).trim()}`)
     }
-    const checkout = await git(directory, ['checkout', '--quiet', '--detach', commit], 120_000)
+    const present = await git(directory, ['cat-file', '-e', `${commitId}^{commit}`])
+    if (present.code !== 0) {
+      const fetched = await git(
+        directory,
+        ['fetch', '--quiet', '--no-tags', 'origin', commitId],
+        120_000,
+      )
+      ensureGitSuccess(fetched, '补齐待检提交失败')
+    }
+    const checkout = await git(directory, ['checkout', '--quiet', '--detach', commitId], 120_000)
     ensureGitSuccess(checkout, '检出提交失败')
     return await callback(directory)
   } finally {
