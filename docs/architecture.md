@@ -8,7 +8,7 @@
 - **服务端**：Node.js 24 内置 `node:http`，入口 `server/index.mjs`，由 `scripts/server.mjs` 托管 API 与 `dist/`。
 - **存储**：SQLite（`node:sqlite`，WAL），默认 `data/stackgate.db`；产物在 `data/artifacts/`，远程仓库镜像在 `data/repos/`。
 - **开发模式**：`scripts/dev.mjs` 同时启动 API `8787` 与 Vite `5173`。
-- **身份**：本地账户 + HttpOnly/SameSite=Strict 会话 Cookie；GitLab Token 只存服务端密文。
+- **身份**：本地账户 + HttpOnly/SameSite=Strict 会话 Cookie；完成首个管理员初始化后允许登录页自助注册，新账户默认仅拥有 `developer` 角色且无安全等级资质；GitLab Token 只存服务端密文。
 
 ## 代码地图
 

@@ -15,13 +15,16 @@ export default function AuthView({
   const [displayName, setDisplayName] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const [mode, setMode] = useState<'login' | 'register'>('login')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const isRegistering = initialized && mode === 'register'
+  const needsAccountDetails = !initialized || isRegistering
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setError('')
-    if (!initialized && password !== confirmPassword) {
+    if (needsAccountDetails && password !== confirmPassword) {
       setError('两次输入的密码不一致')
       return
     }
@@ -31,14 +34,14 @@ export default function AuthView({
     }
     setBusy(true)
     try {
-      const response = initialized
-        ? await api<{ user: User }>('/api/auth/login', {
-            method: 'POST',
-            json: { username, password },
-          })
-        : await api<{ user: User }>('/api/auth/setup', {
+      const response = !initialized
+        ? await api<{ user: User }>('/api/auth/setup', {
             method: 'POST',
             json: { username, displayName, password },
+          })
+        : await api<{ user: User }>(isRegistering ? '/api/auth/register' : '/api/auth/login', {
+            method: 'POST',
+            json: { username, ...(isRegistering ? { displayName } : {}), password },
           })
       onAuthenticated(response.user)
     } catch (submitError) {
@@ -46,6 +49,16 @@ export default function AuthView({
     } finally {
       setBusy(false)
     }
+  }
+
+  const switchMode = () => {
+    const next = mode === 'login' ? 'register' : 'login'
+    setMode(next)
+    setUsername('')
+    setDisplayName('')
+    setPassword('')
+    setConfirmPassword('')
+    setError('')
   }
 
   return (
@@ -95,12 +108,18 @@ export default function AuthView({
 
       <section className="auth-card-wrap">
         <form className="auth-card" onSubmit={submit}>
-          <span className="eyebrow">{initialized ? 'SIGN IN' : 'FIRST-RUN SETUP'}</span>
-          <h2>{initialized ? '登录 StackGate' : '创建首个管理员账户'}</h2>
+          <span className="eyebrow">
+            {!initialized ? 'FIRST-RUN SETUP' : isRegistering ? 'CREATE ACCOUNT' : 'SIGN IN'}
+          </span>
+          <h2>
+            {!initialized ? '创建首个管理员账户' : isRegistering ? '注册 StackGate' : '登录 StackGate'}
+          </h2>
           <p>
-            {initialized
-              ? '使用本地账户登录。管理员可在“团队与资质”中添加其他评审人。'
-              : '首个账户将成为功能安全管理员，具备全部角色与安全等级资质。'}
+            {!initialized
+              ? '首个账户将成为功能安全管理员，具备全部角色与安全等级资质。'
+              : isRegistering
+                ? '注册后立即登录。新账户默认只有开发角色，管理员可再分配其他角色和资质。'
+                : '使用本地账户登录。还没有账户时可以直接注册。'}
           </p>
           <label className="field">
             <span>用户名</span>
@@ -114,7 +133,7 @@ export default function AuthView({
               autoFocus
             />
           </label>
-          {!initialized && (
+          {needsAccountDetails && (
             <label className="field">
               <span>姓名</span>
               <input
@@ -131,12 +150,12 @@ export default function AuthView({
               type="password"
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              autoComplete={initialized ? 'current-password' : 'new-password'}
+              autoComplete={needsAccountDetails ? 'new-password' : 'current-password'}
               minLength={8}
               required
             />
           </label>
-          {!initialized && (
+          {needsAccountDetails && (
             <label className="field">
               <span>确认密码</span>
               <input
@@ -157,13 +176,18 @@ export default function AuthView({
           )}
           <Button
             variant="primary"
-            icon={initialized ? LogIn : UserPlus}
+            icon={needsAccountDetails ? UserPlus : LogIn}
             loading={busy}
             type="submit"
             className="auth-submit"
           >
-            {initialized ? '登录' : '初始化并进入系统'}
+            {!initialized ? '初始化并进入系统' : isRegistering ? '注册并进入系统' : '登录'}
           </Button>
+          {initialized && (
+            <button type="button" className="auth-switch" onClick={switchMode}>
+              {isRegistering ? '已有账户？返回登录' : '没有账户？立即注册'}
+            </button>
+          )}
         </form>
       </section>
     </div>

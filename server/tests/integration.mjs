@@ -151,6 +151,16 @@ try {
 
   const status = await request('GET', '/api/auth/status')
   assert.equal(status.data.initialized, false)
+  const prematureRegistration = await fetch(`${base}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: 'earlyuser',
+      displayName: 'Early User',
+      password: 'RegisterPass123!',
+    }),
+  })
+  assert.equal(prematureRegistration.status, 409)
 
   const setup = await request('POST', '/api/auth/setup', {
     username: 'admin',
@@ -159,6 +169,31 @@ try {
   })
   const admin = setup.cookie
   assert.equal(setup.data.user.isAdmin, true)
+
+  const registrationResponse = await fetch(`${base}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: 'selfregistered',
+      displayName: 'Self Registered',
+      password: 'RegisterPass123!',
+    }),
+  })
+  assert.equal(registrationResponse.status, 201)
+  const registered = await registrationResponse.json()
+  assert.equal(registered.user.isAdmin, false)
+  assert.deepEqual(registered.user.roles, ['developer'])
+  assert.deepEqual(registered.user.levels, [])
+  const duplicateRegistrationResponse = await fetch(`${base}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: 'selfregistered',
+      displayName: 'Duplicate',
+      password: 'RegisterPass123!',
+    }),
+  })
+  assert.equal(duplicateRegistrationResponse.status, 409)
 
   const addUser = async (username, displayName, roles, levels) => {
     const result = await request(

@@ -1128,6 +1128,53 @@ export function createApplication(options = {}) {
     sendJson(ctx.res, 201, { user: getUser(userId) })
   }, { public: true })
 
+  addRoute(routes, 'POST', '/api/auth/register', async (ctx) => {
+    const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count
+    if (count === 0) throw new HttpError(409, '请先创建管理员账户')
+    const body = await ctx.body()
+    const username = stringValue(body.username, '用户名', { min: 3, max: 40 })
+    if (!/^[a-zA-Z0-9_.-]+$/.test(username)) {
+      throw new HttpError(400, '用户名仅允许字母、数字、点、下划线和连字符')
+    }
+    if (db.prepare('SELECT 1 FROM users WHERE lower(username) = lower(?)').get(username)) {
+      throw new HttpError(409, '用户名已存在')
+    }
+    const displayName = stringValue(body.displayName, '姓名', { max: 60 })
+    const password = stringValue(body.password, '密码', { min: 8, max: 200 })
+    const passwordData = hashPassword(password)
+    let userId
+    transaction(db, () => {
+      const result = db
+        .prepare(
+          `
+          INSERT INTO users (
+            username, display_name, password_salt, password_hash, is_admin,
+            roles_json, levels_json, qualification_expiry, active, created_at
+          ) VALUES (?, ?, ?, ?, 0, ?, ?, NULL, 1, ?)
+        `,
+        )
+        .run(
+          username,
+          displayName,
+          passwordData.salt,
+          passwordData.hash,
+          JSON.stringify(['developer']),
+          JSON.stringify([]),
+          nowIso(),
+        )
+      userId = Number(result.lastInsertRowid)
+      audit(db, {
+        actorId: userId,
+        action: 'user.registered',
+        entityType: 'user',
+        entityId: userId,
+        detail: { username, roles: ['developer'] },
+      })
+    })
+    createSession(userId, ctx.res)
+    sendJson(ctx.res, 201, { user: getUser(userId) })
+  }, { public: true })
+
   addRoute(routes, 'POST', '/api/auth/login', async (ctx) => {
     const body = await ctx.body()
     const username = String(body.username ?? '').trim()

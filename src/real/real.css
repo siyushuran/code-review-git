@@ -1323,6 +1323,21 @@ code {
   margin-top: 5px;
 }
 
+.auth-switch {
+  align-self: center;
+  padding: 2px 6px;
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.auth-switch:hover {
+  text-decoration: underline;
+}
+
 /* Shell */
 .app-frame {
   min-height: 100vh;
