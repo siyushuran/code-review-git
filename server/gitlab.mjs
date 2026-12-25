@@ -23,6 +23,7 @@ import {
   EVIDENCE_FINDINGS_EMBEDDED_LIMIT,
   EVIDENCE_FINDINGS_MAX_PAGE_SIZE,
   currentEvidenceFingerprints,
+  currentEvidenceRuns,
   deleteSubjectEvidence,
   ensureGateTarget,
   findingsPageForRun,
@@ -33,6 +34,7 @@ import {
   upsertDisposition,
 } from './evidence-store.mjs'
 import { startGateExecution } from './gates.mjs'
+import { evidenceSourceForFinding, readRiskFindingSource } from './evidence-source.mjs'
 
 const MAX_SYNC_MRS = 100
 const REQUEST_TIMEOUT_MS = 20_000
@@ -1120,6 +1122,67 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     return getMrRisk(ownerId, row.id)
   }
 
+  async function getMrRiskFindingSource(ownerId, mrId, analysisId, fingerprint) {
+    const id = Number(analysisId)
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new HttpError(400, 'analysisId 必须是正整数')
+    }
+    const key = String(fingerprint || '').trim()
+    if (!/^[0-9a-f]{64}$/i.test(key)) {
+      throw new HttpError(400, '风险发现指纹必须是 64 位十六进制摘要')
+    }
+    const row = getOwnedMrRow(ownerId, mrId)
+    const analysis = db
+      .prepare('SELECT * FROM gitlab_risk_analyses WHERE id = ? AND mr_id = ?')
+      .get(id, row.id)
+    if (!analysis) throw new HttpError(404, '风险分析不存在')
+    const result = parseJson(analysis.result_json, {})
+    const findings = [
+      ...(result.files || []).flatMap((file) => file.findings || []),
+      ...(result.topFindings || []),
+    ]
+    const finding = findings.find((item) => item?.fingerprint === key)
+    if (!finding) throw new HttpError(404, '风险发现不存在')
+    const input = parseJson(analysis.input_json, {})
+    const file = (result.files || []).find((item) =>
+      (item.findings || []).some((entry) => entry?.fingerprint === key),
+    )
+    const useRemovedSide =
+      Boolean(file?.oldPath) &&
+      (file?.status === 'deleted' ||
+        (Number(file?.additions || 0) === 0 && Number(file?.deletions || 0) > 0))
+    const readFilePath = useRemovedSide ? String(file.oldPath) : finding.filePath
+    const readStartSha = useRemovedSide ? String(input.startSha || '').trim() : ''
+    const storedRepositories =
+      Array.isArray(result.repositories) && result.repositories.length > 0
+        ? result.repositories
+        : input.repositories || []
+    const repositories = storedRepositories
+      .map((item) => {
+        const projectId = Number(item.id)
+        const project =
+          Number.isInteger(projectId) && projectId > 0
+            ? db.prepare('SELECT name, location FROM projects WHERE id = ?').get(projectId)
+            : null
+        return {
+          id: projectId,
+          name: project?.name || item.name || '',
+          location: project?.location || item.location || '',
+          filePath: readFilePath,
+          commit: useRemovedSide
+            ? readStartSha
+            : item.headSha || item.resolvedRevision || '',
+        }
+      })
+      .filter((item) => item.id > 0 && item.location)
+    const source = await readRiskFindingSource({ finding, repositories })
+    return {
+      analysisId: analysis.id,
+      fingerprint: key,
+      ...source,
+    }
+  }
+
   function deleteConnection(ownerId, id) {
     const row = getConnectionRow(id, ownerId)
     transaction(db, () => {
@@ -1145,58 +1208,28 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     const auth = authForConnection(connection)
     const gitlabUser = await fetchGitLabUser(connection.base_url, auth)
     const collected = new Map()
-    const activeProjectIds = new Set()
     const warnings = []
     const addItems = (items) => {
       for (const item of items) {
         if (!item?.id || collected.has(item.id)) continue
         collected.set(item.id, { raw: item })
-        const projectId = Number(item.project_id)
-        const assigneeId = item.assignee_id ?? item.assignee?.id
-        const explicitlyRelated =
-          Number(item.author?.id) === gitlabUser.id ||
-          (Array.isArray(item.reviewers) &&
-            item.reviewers.some((reviewer) => Number(reviewer.id) === gitlabUser.id)) ||
-          (Array.isArray(item.assignees) &&
-            item.assignees.some((assignee) => Number(assignee.id) === gitlabUser.id)) ||
-          Number(assigneeId) === gitlabUser.id
-        if (explicitlyRelated && Number.isInteger(projectId)) activeProjectIds.add(projectId)
       }
     }
 
+    let globalListFailed = false
     try {
       addItems(
         await requestPaged(connection.base_url, auth, '/merge_requests', {
           scope: 'all',
           state: 'opened',
-          reviewer_id: gitlabUser.id,
           order_by: 'updated_at',
           sort: 'desc',
         }),
-        'reviewer_id',
       )
     } catch (error) {
-      if (error.statusCode === 400) {
-        try {
-          addItems(
-            await requestPaged(connection.base_url, auth, '/merge_requests', {
-              scope: 'all',
-              state: 'opened',
-              reviewer_username: gitlabUser.username,
-              order_by: 'updated_at',
-              sort: 'desc',
-            }),
-            'reviewer_username',
-          )
-          warnings.push('reviewer_id 参数不受支持，已改用 reviewer_username')
-        } catch (fallbackError) {
-          warnings.push(`无法按评审人查询：${fallbackError.message}`)
-        }
-      } else if (error.statusCode === 403) {
-        warnings.push('无法查询所有项目中的评审人 MR，仅同步 assigned_to_me')
-      } else {
-        throw error
-      }
+      if (error.statusCode !== 403) throw error
+      globalListFailed = true
+      warnings.push('无法查询全部开放 MR，仅同步指定给我和由我创建的 MR')
     }
     try {
       addItems(
@@ -1227,7 +1260,7 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
       warnings.push('created_by_me 查询返回 403')
     }
 
-    if (collected.size === 0 && warnings.some((item) => item.includes('无法按评审人'))) {
+    if (collected.size === 0 && globalListFailed) {
       const error = new HttpError(502, `GitLab 同步失败：${warnings.join('；')}`)
       db.prepare(
         'UPDATE gitlab_connections SET last_sync_error = ?, updated_at = ? WHERE id = ?',
@@ -1252,7 +1285,7 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
           raw.project_id,
           raw.iid,
           raw,
-          { requireRelated: true, mergeableProjectIds: activeProjectIds },
+          { requireQueueAccess: true },
         )
         if (!mrId) skipped += 1
         return mrId
@@ -1348,12 +1381,9 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
       optional(`${base}/approvals`),
     ])
     if (
-      options.requireRelated &&
+      options.requireQueueAccess &&
       !isCurrentUserRelated(detail, approvals, connection.gitlab_user_id) &&
-      !(
-        detail.user?.can_merge === true &&
-        options.mergeableProjectIds?.has(Number(projectId))
-      )
+      detail.user?.can_merge !== true
     ) {
       return null
     }
@@ -1960,6 +1990,35 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     }
   }
 
+  async function getMrEvidenceFindingSource(ownerId, mrId, findingId) {
+    const id = Number(findingId)
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new HttpError(400, 'findingId 必须是正整数')
+    }
+    const row = getOwnedMrRow(ownerId, mrId)
+    const finding = db
+      .prepare(
+        `
+        SELECT f.*,
+               gt.project_id AS target_project_id,
+               gt.source_commit AS target_source_commit
+        FROM evidence_findings f
+        JOIN evidence_runs er ON er.id = f.run_id
+        JOIN gate_targets gt ON gt.id = er.target_id
+        WHERE f.id = ?
+          AND f.subject_kind = 'gitlab_mr'
+          AND f.subject_id = ?
+          AND er.subject_kind = 'gitlab_mr'
+          AND er.subject_id = ?
+          AND gt.subject_kind = 'gitlab_mr'
+          AND gt.subject_id = ?
+      `,
+      )
+      .get(id, row.id, row.id, row.id)
+    if (!finding) throw new HttpError(404, '门禁证据发现不存在')
+    return evidenceSourceForFinding(db, finding)
+  }
+
   async function startMrEvidence(ownerId, mrId, kind) {
     if (!EVIDENCE_KINDS.includes(kind)) {
       throw new HttpError(400, `未知门禁类型：${kind}`)
@@ -2054,6 +2113,40 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     if (!currentFingerprints.has(fingerprint)) {
       throw new HttpError(409, '该证据发现不属于当前有效的门禁证据，请重新运行对应门禁后再处置')
     }
+    const currentRunIds = new Set(
+      currentEvidenceRuns(db, {
+        subjectKind: 'gitlab_mr',
+        subjectId: row.id,
+        currentContextHash: context.contextHash,
+      }).map((item) => item.id),
+    )
+    const evidenceFinding = db
+      .prepare(
+        `
+        SELECT f.*,
+               gt.project_id AS target_project_id,
+               gt.source_commit AS target_source_commit,
+               gt.context_hash AS target_context_hash
+        FROM evidence_findings f
+        JOIN evidence_runs er ON er.id = f.run_id
+        JOIN gate_targets gt ON gt.id = er.target_id
+        WHERE f.subject_kind = 'gitlab_mr' AND f.subject_id = ? AND f.fingerprint = ?
+        ORDER BY f.id DESC
+      `,
+      )
+      .all(row.id, fingerprint)
+      .find((item) => currentRunIds.has(item.run_id))
+    if (!evidenceFinding) {
+      throw new HttpError(409, '该证据发现不属于当前有效的门禁证据，请重新运行对应门禁后再处置')
+    }
+    const source = await evidenceSourceForFinding(db, evidenceFinding)
+    const evidenceReference = {
+      runId: evidenceFinding.run_id,
+      contextHash: evidenceFinding.target_context_hash || '',
+      sourceCommit: evidenceFinding.target_source_commit || '',
+      snippetSha256: source.snippetSha256 || '',
+      sourceStatus: source.available ? 'available' : source.reason || 'unavailable',
+    }
     const status = String(body.status || '')
     if (!['confirmed', 'dismissed', 'fixed', 'reopened'].includes(status)) {
       throw new HttpError(400, '处置状态必须为 confirmed、dismissed、fixed 或 reopened')
@@ -2071,13 +2164,19 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
         status,
         note,
         actorId: ownerId,
+        evidence: evidenceReference,
       })
       audit(db, {
         actorId: ownerId,
         action: `gitlab.evidence.finding.${status}`,
         entityType: 'gitlab_mr',
         entityId: row.id,
-        detail: { fingerprint, note },
+        detail: {
+          findingId: evidenceFinding.id,
+          fingerprint,
+          note,
+          evidence: evidenceReference,
+        },
       })
     })
     return getMrEvidence(ownerId, row.id)
@@ -2097,8 +2196,10 @@ export function createGitLabService({ db, dataRoot, artifactRoot, secretKey }) {
     analyzeMrRisk,
     refreshMrRepositories,
     decideMrRiskFinding,
+    getMrRiskFindingSource,
     getMrEvidence,
     getMrEvidenceFindings,
+    getMrEvidenceFindingSource,
     startMrEvidence,
     getMrEvidenceArtifact,
     decideMrEvidenceFinding,

@@ -18,6 +18,14 @@ void update_sensor(int input)
     sensor_value = input;
 }
 `
+const startupPath = path.join('src', 'startup.c')
+const startupSource = `static int boot_flag = 0;
+
+void boot_init(void)
+{
+    boot_flag = 1;
+}
+`
 const featureSource = `static int sensor_value = 0;
 
 void update_sensor(int input)
@@ -25,17 +33,27 @@ void update_sensor(int input)
     sensor_value = input;
     if (sensor_value > 100) {
         sensor_value = 100;
+        return;
     }
 }
 `
-const mrDiff = `@@ -3,4 +3,7 @@
+const mrDiff = `@@ -3,4 +3,8 @@
  void update_sensor(int input)
  {
      sensor_value = input;
 +    if (sensor_value > 100) {
 +        sensor_value = 100;
++        return;
 +    }
  }
+`
+const startupDiff = `@@ -1,6 +0,0 @@
+-static int boot_flag = 0;
+-
+-void boot_init(void)
+-{
+-    boot_flag = 1;
+-}
 `
 
 function git(args, cwd) {
@@ -76,6 +94,7 @@ try {
   git(['config', 'user.name', 'Risk Refresh Test'], authorDir)
   mkdirSync(path.join(authorDir, 'src'), { recursive: true })
   writeFileSync(path.join(authorDir, sourcePath), baseSource)
+  writeFileSync(path.join(authorDir, startupPath), startupSource)
   git(['add', '.'], authorDir)
   git(['commit', '-m', 'feat: initialize sensor update'], authorDir)
   const baseSha = git(['rev-parse', 'HEAD'], authorDir)
@@ -87,6 +106,7 @@ try {
 
   git(['checkout', '-b', 'feature'], authorDir)
   writeFileSync(path.join(authorDir, sourcePath), featureSource)
+  git(['rm', 'src/startup.c'], authorDir)
   git(['commit', '-am', 'feat: clamp sensor update'], authorDir)
   const headSha = git(['rev-parse', 'HEAD'], authorDir)
   git(['push', 'origin', 'feature'], authorDir)
@@ -172,6 +192,13 @@ try {
        VALUES (?, ?, ?, ?, ?)`,
     )
     .run(mrId, 'src/app.c', 'src/app.c', mrDiff, now)
+  app.db
+    .prepare(
+      `INSERT INTO gitlab_diffs (
+        mr_id, old_path, new_path, diff, deleted_file, synced_at
+      ) VALUES (?, ?, ?, ?, 1, ?)`,
+    )
+    .run(mrId, 'src/startup.c', 'src/startup.c', startupDiff, now)
 
   const mapping = await request(
     base,
@@ -188,7 +215,26 @@ try {
   assert.equal(before.data.analysis.fresh, true)
   assert.equal(before.data.analysis.summary.repositoryWarnings, 1)
   assert.equal(before.data.analysis.summary.contextFiles, 0)
-  assert.match(before.data.analysis.files[0].contextError, /未找到该文件当前版本/)
+  const beforeAppFile = before.data.analysis.files.find(
+    (item) => item.path === 'src/app.c',
+  )
+  assert.ok(beforeAppFile)
+  assert.match(beforeAppFile.contextError, /未找到该文件当前版本/)
+  const beforeFinding = before.data.analysis.topFindings.find(
+    (item) => item.ruleId === 'SG-GL-CONTROL-FLOW-EXIT',
+  )
+  assert.ok(beforeFinding)
+  const unavailableSource = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${before.data.analysis.id}/findings/${beforeFinding.fingerprint}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(unavailableSource.status, 200, JSON.stringify(unavailableSource.data))
+  assert.equal(unavailableSource.data.available, false)
+  assert.equal(unavailableSource.data.reason, 'commit_unavailable')
+  assert.deepEqual(unavailableSource.data.lines, [])
 
   const developer = await request(
     base,
@@ -231,10 +277,14 @@ try {
   assert.equal(refreshed.data.risk.analysis.fresh, true)
   assert.equal(refreshed.data.risk.analysis.summary.repositoryWarnings, 0)
   assert.equal(refreshed.data.risk.analysis.summary.contextFiles, 1)
-  assert.equal(refreshed.data.risk.analysis.files[0].contextError, '')
-  assert.equal(refreshed.data.risk.analysis.files[0].contextRepository.id, projectId)
+  const refreshedAppFile = refreshed.data.risk.analysis.files.find(
+    (item) => item.path === 'src/app.c',
+  )
+  assert.ok(refreshedAppFile)
+  assert.equal(refreshedAppFile.contextError, '')
+  assert.equal(refreshedAppFile.contextRepository.id, projectId)
   assert.ok(
-    refreshed.data.risk.analysis.files[0].changedFunctions.some(
+    refreshedAppFile.changedFunctions.some(
       (item) => item.name === 'update_sensor',
     ),
   )
@@ -242,6 +292,114 @@ try {
     spawnSync('git', ['cat-file', '-e', `${headSha}^{commit}`], { cwd: localDir }).status,
     0,
   )
+  const analysis = refreshed.data.risk.analysis
+  const sourceFinding = analysis.topFindings.find(
+    (item) => item.ruleId === 'SG-GL-CONTROL-FLOW-EXIT',
+  )
+  assert.ok(sourceFinding)
+  const source = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/${sourceFinding.fingerprint}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(source.status, 200, JSON.stringify(source.data))
+  assert.equal(source.data.available, true)
+  assert.equal(source.data.sourceCommit, headSha)
+  assert.equal(source.data.repositoryName, 'Refresh Firmware')
+  assert.equal(source.data.range.focusLine, sourceFinding.line)
+  assert.ok(
+    source.data.lines.some(
+      (line) => line.focus && line.text.includes('return;'),
+    ),
+  )
+  assert.match(source.data.snippetSha256, /^[a-f0-9]{64}$/)
+  assert.ok(!JSON.stringify(source.data).includes(localDir))
+  const removedFinding = analysis.topFindings.find(
+    (item) => item.ruleId === 'SG-GL-BOOT-LAYOUT-CHANGE',
+  )
+  assert.ok(removedFinding)
+  assert.equal(removedFinding.filePath, 'src/startup.c')
+  const removedSource = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/${removedFinding.fingerprint}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(removedSource.status, 200, JSON.stringify(removedSource.data))
+  assert.equal(removedSource.data.available, true)
+  assert.equal(removedSource.data.sourceCommit, baseSha)
+  assert.equal(removedSource.data.filePath, 'src/startup.c')
+  assert.equal(removedSource.data.range.focusLine, removedFinding.line)
+  assert.ok(
+    removedSource.data.lines.some(
+      (line) => line.focus && line.text.includes('boot_flag = 0'),
+    ),
+  )
+  const committedSource = readFileSync(path.join(localDir, sourcePath), 'utf8')
+  writeFileSync(
+    path.join(localDir, sourcePath),
+    `${committedSource}\n/* 工作区后续修改不得进入风险代码证据 */\n`,
+  )
+  try {
+    const committedRequest = await request(
+      base,
+      'GET',
+      `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/${sourceFinding.fingerprint}/source`,
+      undefined,
+      cookie,
+    )
+    assert.equal(committedRequest.status, 200)
+    assert.ok(
+      !committedRequest.data.lines.some((line) =>
+        line.text.includes('工作区后续修改'),
+      ),
+    )
+  } finally {
+    writeFileSync(path.join(localDir, sourcePath), committedSource)
+  }
+  const invalidAnalysis = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/not-a-number/findings/${sourceFinding.fingerprint}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(invalidAnalysis.status, 400)
+  const invalidFingerprint = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/not-a-fingerprint/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(invalidFingerprint.status, 400)
+  const missingFinding = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/${'0'.repeat(64)}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(missingFinding.status, 404)
+  const missingAnalysis = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/999999999/findings/${sourceFinding.fingerprint}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(missingAnalysis.status, 404)
+  const foreignSource = await request(
+    base,
+    'GET',
+    `/api/gitlab/mrs/${mrId}/risk/analyses/${analysis.id}/findings/${sourceFinding.fingerprint}/source`,
+    undefined,
+    developerLogin.cookie,
+  )
+  assert.equal(foreignSource.status, 404)
   const checkedOutSource = await withCheckout(localDir, headSha, async (checkout) =>
     readFileSync(path.join(checkout, sourcePath), 'utf8'),
   )

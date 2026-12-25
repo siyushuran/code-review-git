@@ -513,6 +513,13 @@ export interface GitLabRiskDisposition {
   decidedByName: string
   expiresAt?: string | null
   expired?: boolean
+  evidence?: {
+    runId: number
+    contextHash: string
+    sourceCommit: string
+    snippetSha256: string
+    sourceStatus: string
+  }
 }
 
 export type GitLabRiskLevel = 'high' | 'medium' | 'low'
@@ -694,6 +701,42 @@ export interface EvidenceFinding {
   disposition?: GitLabRiskDisposition | null
 }
 
+export interface EvidenceSourceLine {
+  number: number
+  text: string
+  focus: boolean
+}
+
+export interface FindingSource {
+  filePath: string
+  line: number
+  sourceCommit: string
+  repositoryName: string
+  contextLines: number
+  available: boolean
+  reason?: string
+  message?: string
+  fileLineCount?: number
+  snippetSha256?: string
+  range: {
+    startLine: number
+    endLine: number
+    focusLine: number
+  } | null
+  lines: EvidenceSourceLine[]
+}
+
+export interface EvidenceSource extends FindingSource {
+  findingId: number
+  runId: number
+}
+
+export interface RiskFindingSource extends FindingSource {
+  analysisId: number
+  fingerprint: string
+  repositoryId: number
+}
+
 export interface EvidenceFindingCounts {
   total: number
   blocking: number
@@ -722,6 +765,7 @@ export interface EvidenceScanScope {
   projectUnits: number | null
   dependencyGraph: string
   fallbackReason: string
+  outsideScopeSources?: string[]
 }
 
 export interface EvidenceScanComparison {

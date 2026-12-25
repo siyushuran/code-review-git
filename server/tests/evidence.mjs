@@ -613,6 +613,129 @@ try {
   )
   assert.equal(oversizedPage.status, 400)
 
+  const sourceFinding = evidenceStatic.findings.find(
+    (finding) => finding.severity === 'blocking',
+  )
+  assert.ok(sourceFinding)
+  const committedSource = readFileSync(path.join(repoDir, 'src', 'app.c'), 'utf8')
+  writeFileSync(
+    path.join(repoDir, 'src', 'app.c'),
+    `${committedSource}\n/* 工作区后续修改不得进入扫描证据 */\n`,
+  )
+  let sourceResponse
+  try {
+    sourceResponse = await request(
+      'GET',
+      `/api/gitlab/mrs/${mr.id}/evidence/findings/${sourceFinding.id}/source`,
+      undefined,
+      cookie,
+    )
+  } finally {
+    writeFileSync(path.join(repoDir, 'src', 'app.c'), committedSource)
+  }
+  assert.equal(sourceResponse.status, 200, JSON.stringify(sourceResponse.data))
+  assert.equal(sourceResponse.data.available, true)
+  assert.equal(sourceResponse.data.sourceCommit, headSha)
+  assert.equal(sourceResponse.data.repositoryName, project.name)
+  assert.equal(sourceResponse.data.range.focusLine, sourceFinding.line)
+  assert.ok(
+    sourceResponse.data.lines.some(
+      (line) => line.focus && line.text.includes('sprintf'),
+    ),
+  )
+  assert.match(sourceResponse.data.snippetSha256, /^[a-f0-9]{64}$/)
+  assert.ok(!JSON.stringify(sourceResponse.data).includes(repoDir))
+  assert.ok(
+    !sourceResponse.data.lines.some((line) => line.text.includes('工作区后续修改')),
+  )
+
+  const missingSourceFinding = bulkStatic.findings.find((finding) =>
+    finding.filePath.startsWith('src/bulk-'),
+  )
+  assert.ok(missingSourceFinding)
+  const missingSource = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/${missingSourceFinding.id}/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(missingSource.status, 200)
+  assert.equal(missingSource.data.available, false)
+  assert.equal(missingSource.data.reason, 'file_unavailable')
+  assert.match(missingSource.data.message, /不存在该文件/)
+  assert.deepEqual(missingSource.data.lines, [])
+
+  const invalidSourceId = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/not-a-number/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(invalidSourceId.status, 400)
+  const foreignSource = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/${sourceFinding.id}/source`,
+    undefined,
+    otherCookie,
+  )
+  assert.equal(foreignSource.status, 404)
+  const missingSourceId = await request(
+    'GET',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/999999999/source`,
+    undefined,
+    cookie,
+  )
+  assert.equal(missingSourceId.status, 404)
+
+  const confirmedEvidence = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/${sourceFinding.fingerprint}/disposition`,
+    { status: 'confirmed', note: '' },
+    cookie,
+  )
+  assert.equal(confirmedEvidence.status, 200, JSON.stringify(confirmedEvidence.data))
+  const confirmedStatic = confirmedEvidence.data.evidence.kinds.find(
+    (item) => item.kind === 'static',
+  )
+  const confirmedFinding = confirmedStatic.findings.find(
+    (item) => item.fingerprint === sourceFinding.fingerprint,
+  )
+  assert.equal(confirmedFinding.disposition.status, 'confirmed')
+  assert.equal(confirmedFinding.disposition.evidence.runId, staticRun.id)
+  assert.match(confirmedFinding.disposition.evidence.contextHash, /^[a-f0-9]{64}$/)
+  assert.equal(confirmedFinding.disposition.evidence.sourceCommit, headSha)
+  assert.match(confirmedFinding.disposition.evidence.snippetSha256, /^[a-f0-9]{64}$/)
+  assert.equal(confirmedFinding.disposition.evidence.sourceStatus, 'available')
+
+  const unavailableDecision = await request(
+    'POST',
+    `/api/gitlab/mrs/${mr.id}/evidence/findings/${missingSourceFinding.fingerprint}/disposition`,
+    { status: 'confirmed', note: '' },
+    cookie,
+  )
+  assert.equal(unavailableDecision.status, 200, JSON.stringify(unavailableDecision.data))
+  const unavailableStatic = unavailableDecision.data.evidence.kinds.find(
+    (item) => item.kind === 'static',
+  )
+  const unavailableFinding = unavailableStatic.findings.find(
+    (item) => item.fingerprint === missingSourceFinding.fingerprint,
+  )
+  assert.equal(unavailableFinding.disposition.evidence.snippetSha256, '')
+  assert.equal(unavailableFinding.disposition.evidence.sourceStatus, 'file_unavailable')
+  const evidenceDecisionAudit = app.db
+    .prepare(
+      `
+      SELECT detail_json FROM audit_log
+      WHERE action = 'gitlab.evidence.finding.confirmed'
+      ORDER BY id DESC LIMIT 1
+    `,
+    )
+    .get()
+  const evidenceAuditDetail = JSON.parse(evidenceDecisionAudit.detail_json)
+  assert.equal(evidenceAuditDetail.findingId, missingSourceFinding.id)
+  assert.equal(evidenceAuditDetail.evidence.runId, staticRun.id)
+  assert.equal(evidenceAuditDetail.evidence.sourceStatus, 'file_unavailable')
+
   await request(
     'POST',
     `/api/gitlab/mrs/${mr.id}/evidence/test/run`,

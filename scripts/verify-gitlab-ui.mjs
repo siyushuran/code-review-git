@@ -375,8 +375,9 @@ try {
   const bulkFindings = Array.from({ length: 45 }, (_, index) => ({
     id: 8000 + index,
     runId: 9001,
-    filePath: `src/bulk-${String(index).padStart(2, '0')}.c`,
-    line: 100 + index,
+    filePath:
+      index < 2 ? 'src/bulk-shared.c' : `src/bulk-${String(index).padStart(2, '0')}.c`,
+    line: index < 2 ? 101 + index : 100 + index,
     ruleId: `BULK-RULE-${index}`,
     category: '外部规范扫描',
     severity: index % 3 === 0 ? 'blocking' : 'advisory',
@@ -385,9 +386,92 @@ try {
     fingerprint: `fixture-bulk-${index}`,
     disposition: null,
   }))
+  const sourceFindingIds = []
+  const riskSourceFingerprints = []
+  let riskSourceFocusLine = 0
   const interceptMrApi = async (route) => {
     const request = route.request()
     const url = new URL(request.url())
+    const riskSourceMatch =
+      /\/risk\/analyses\/(\d+)\/findings\/([0-9a-f]+)\/source$/.exec(url.pathname)
+    if (request.method() === 'GET' && riskSourceMatch) {
+      riskSourceFingerprints.push(riskSourceMatch[2])
+      const focusLine = riskSourceFocusLine || 101
+      const startLine = Math.floor((focusLine - 1) / 20) * 20 + 1
+      const endLine = startLine + 19
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          analysisId: Number(riskSourceMatch[1]),
+          fingerprint: riskSourceMatch[2],
+          filePath: 'drivers/adc/adc_dma.c',
+          line: focusLine,
+          sourceCommit: '1234567890abcdef1234567890abcdef12345678',
+          repositoryName: 'GC9005 Firmware',
+          repositoryId: 1,
+          contextLines: 4,
+          available: true,
+          range: { startLine, endLine, focusLine },
+          fileLineCount: 240,
+          snippetSha256: 'b'.repeat(64),
+          lines: Array.from({ length: 20 }, (_, index) => {
+            const line = startLine + index
+            return {
+              number: line,
+              text:
+                line === focusLine
+                  ? '    sprintf(adc_buffer, "%u", sample_count);'
+                  : `fixture risk line ${line}`,
+              focus: line === focusLine,
+            }
+          }),
+        }),
+      })
+      return
+    }
+    const sourceMatch = /\/evidence\/findings\/(\d+)\/source$/.exec(url.pathname)
+    if (request.method() === 'GET' && sourceMatch) {
+      const findingId = Number(sourceMatch[1])
+      sourceFindingIds.push(findingId)
+      const finding = bulkFindings.find((item) => item.id === findingId)
+      const startLine =
+        Math.floor((Math.max(1, finding?.line || 1) - 1) / 20) * 20 + 1
+      const endLine = startLine + 19
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          findingId,
+          runId: 9001,
+          filePath: finding?.filePath || 'src/bulk-unknown.c',
+          line: finding?.line || 1,
+          sourceCommit: '1234567890abcdef1234567890abcdef12345678',
+          repositoryName: 'GC9005 Firmware',
+          contextLines: 4,
+          available: true,
+          range: {
+            startLine,
+            endLine,
+            focusLine: finding?.line || 1,
+          },
+          fileLineCount: 240,
+          snippetSha256: 'a'.repeat(64),
+          lines: Array.from({ length: 20 }, (_, index) => {
+            const line = startLine + index
+            return {
+              number: line,
+              text:
+                line === 101 || line === 102
+                  ? `shared-return-${line};`
+                  : `fixture source line ${line}`,
+              focus: line === finding?.line,
+            }
+          }),
+        }),
+      })
+      return
+    }
     if (request.method() === 'GET' && /\/evidence\/[^/]+\/findings$/.test(url.pathname)) {
       const offset = Number(url.searchParams.get('offset') || 0)
       const limit = Number(url.searchParams.get('limit') || 20)
@@ -470,6 +554,25 @@ try {
     .filter({ hasText: '仍缺少 MR 提交' })
     .last()
     .waitFor()
+  const riskFinding = page.locator('.gitlab-risk-finding').first()
+  const riskLocation = await riskFinding.locator('.risk-finding-location').innerText()
+  const riskLineMatch = /:\s*(\d+)\s*$/.exec(riskLocation)
+  assert.ok(riskLineMatch, `无法从风险位置读取行号：${riskLocation}`)
+  riskSourceFocusLine = Number(riskLineMatch[1])
+  await riskFinding.getByRole('button', { name: '查看代码' }).click()
+  await riskFinding.locator('.evidence-source-line.focus').waitFor()
+  assert.match(
+    await riskFinding.locator('.evidence-source-line.focus').innerText(),
+    /sprintf\(adc_buffer/,
+  )
+  assert.match(
+    await riskFinding.locator('.evidence-source-meta').innerText(),
+    /提交\s+1234567890/,
+  )
+  assert.equal(riskSourceFingerprints.length, 1)
+  await shot('real-gitlab-risk-source')
+  await riskFinding.getByRole('button', { name: '收起代码' }).click()
+  assert.equal(await riskFinding.locator('.evidence-source-line').count(), 0)
   await page.getByRole('button', { name: '确认需要关注' }).first().click()
   await page.getByText('已确认存在风险').first().waitFor()
   const evidenceText = await page.locator('.gitlab-risk-evidence').innerText()
@@ -482,6 +585,28 @@ try {
   await page.getByRole('button', { name: /查看发现（45）/ }).click()
   await page.locator('.evidence-finding').first().waitFor()
   assert.equal(await page.locator('.evidence-finding').count(), 20)
+  const firstFinding = page.locator('.evidence-finding').nth(0)
+  await firstFinding.getByRole('button', { name: '查看代码' }).click()
+  await firstFinding.locator('.evidence-source-line.focus').waitFor()
+  assert.match(
+    await firstFinding.locator('.evidence-source-line.focus').innerText(),
+    /shared-return-101/,
+  )
+  assert.match(await firstFinding.locator('.evidence-source-meta').innerText(), /提交\s+1234567890/)
+  assert.equal(sourceFindingIds.length, 1)
+  const secondFinding = page.locator('.evidence-finding').nth(1)
+  await secondFinding.getByRole('button', { name: '查看代码' }).click()
+  await secondFinding.locator('.evidence-source-line.focus').waitFor()
+  assert.match(
+    await secondFinding.locator('.evidence-source-line.focus').innerText(),
+    /shared-return-102/,
+  )
+  assert.equal(sourceFindingIds.length, 1)
+  await firstFinding.getByRole('button', { name: /展开本块其余/ }).click()
+  assert.equal(await firstFinding.locator('.evidence-source-line').count(), 20)
+  await shot('real-gitlab-evidence-source')
+  await firstFinding.getByRole('button', { name: '收起到发现行上下文' }).click()
+  assert.equal(await firstFinding.locator('.evidence-source-line').count(), 5)
   await page.getByText(/第 1 \/ 3 页/).waitFor()
   await page.getByRole('button', { name: /下一页/ }).click()
   await page.getByText(/第 2 \/ 3 页/).waitFor()

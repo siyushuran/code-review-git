@@ -402,6 +402,22 @@
   font: 500 9.5px var(--font-mono);
 }
 
+.risk-finding-location-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 3px;
+}
+
+.risk-finding-location-row .risk-finding-location {
+  margin-top: 0;
+}
+
+.risk-finding-location-row .evidence-source-toggle {
+  margin-left: 0;
+}
+
 .gitlab-risk-finding > p {
   margin: 8px 0 7px 32px;
   font-size: 10.5px;
@@ -424,6 +440,23 @@
   color: #334c47;
   background: #f3f8f7;
   border-radius: 5px;
+}
+
+.gitlab-risk-finding > .evidence-source {
+  margin: 8px 0 7px 32px;
+}
+
+.gitlab-risk-finding.compact > .evidence-source {
+  margin-top: 6px;
+}
+
+.gitlab-risk-finding.severity-high .evidence-source-line.focus {
+  background: var(--red-soft);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.gitlab-risk-finding.severity-high .evidence-source-line.focus > span {
+  background: var(--red-soft);
 }
 
 .gitlab-risk-question strong {
@@ -7174,11 +7207,143 @@ a.btn {
   overflow-wrap: anywhere;
 }
 
+.evidence-source-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 0;
+  color: var(--teal-dark);
+  background: none;
+  border: 0;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.evidence-source-toggle:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
 .evidence-finding p {
   margin: 0;
   color: var(--ink-2);
   font-size: 11.5px;
   line-height: 1.5;
+}
+
+.evidence-source {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--line);
+}
+
+.evidence-source-status {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.evidence-source-unavailable {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 8px;
+  color: var(--amber-dark);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-line);
+  border-radius: 5px;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.evidence-source-unavailable svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.evidence-source-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px 10px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.evidence-source-meta code {
+  color: var(--ink-2);
+  font: 500 9.5px var(--font-mono);
+}
+
+.evidence-source-code {
+  max-width: 100%;
+  max-height: 360px;
+  overflow: auto;
+  padding: 4px 0;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  scrollbar-gutter: stable;
+}
+
+.evidence-source-line {
+  display: grid;
+  grid-template-columns: 42px minmax(max-content, 1fr);
+  min-height: 18px;
+  line-height: 18px;
+  white-space: pre;
+}
+
+.evidence-source-line > span {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  padding-right: 9px;
+  color: var(--faint);
+  background: var(--surface-2);
+  font: 500 9.5px/18px var(--font-mono);
+  text-align: right;
+  user-select: none;
+}
+
+.evidence-source-line > code {
+  padding: 0 10px 0 7px;
+  color: var(--ink-2);
+  font: 400 10.5px/18px var(--font-mono);
+  tab-size: 4;
+}
+
+.evidence-source-line.focus {
+  background: var(--amber-soft);
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+
+.evidence-finding.severity-blocking .evidence-source-line.focus {
+  background: var(--red-soft);
+  box-shadow: inset 3px 0 0 var(--red);
+}
+
+.evidence-source-line.focus > span {
+  color: var(--ink-2);
+  background: var(--amber-soft);
+}
+
+.evidence-finding.severity-blocking .evidence-source-line.focus > span {
+  background: var(--red-soft);
+}
+
+.evidence-source-more {
+  align-self: flex-start;
+  padding: 0;
+  color: var(--teal-dark);
+  background: none;
+  border: 0;
+  font-size: 10.5px;
+  cursor: pointer;
 }
 
 .evidence-disposition {
@@ -7195,6 +7360,19 @@ a.btn {
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+}
+
+.evidence-disposition-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.evidence-disposition-copy small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .evidence-disposition button {

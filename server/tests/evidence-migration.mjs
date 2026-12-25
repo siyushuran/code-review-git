@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import {
   initDatabase,
   normalizeProjectSettings,
@@ -11,13 +12,130 @@ import {
   verifyAuditChain,
 } from '../db.mjs'
 import { reviewTargetContext } from '../evidence.mjs'
-import { serializeEvidenceRun } from '../evidence-store.mjs'
+import {
+  reopenFixedDispositions,
+  serializeEvidenceRun,
+  upsertDisposition,
+} from '../evidence-store.mjs'
 
 const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'stackgate-migration-test-'))
 const dbPath = path.join(tempRoot, 'stackgate.db')
 
 try {
+  const legacyDispositionDb = new DatabaseSync(dbPath)
+  try {
+    legacyDispositionDb.exec(`
+      CREATE TABLE users (id INTEGER PRIMARY KEY);
+      CREATE TABLE finding_dispositions (
+        subject_kind TEXT NOT NULL,
+        subject_id INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        decided_by INTEGER REFERENCES users(id),
+        decided_at TEXT NOT NULL,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (subject_kind, subject_id, fingerprint)
+      );
+      INSERT INTO finding_dispositions (
+        subject_kind, subject_id, fingerprint, status, note, decided_at,
+        created_at, updated_at
+      ) VALUES ('legacy-seed', 0, 'legacy-fingerprint', 'confirmed', '保留旧记录',
+        '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z',
+        '2026-12-20T00:00:00.000Z');
+      DROP TABLE users;
+    `)
+  } finally {
+    legacyDispositionDb.close()
+  }
   let db = initDatabase(dbPath)
+  const upgradedDispositionColumns = new Set(
+    db
+      .prepare('PRAGMA table_info(finding_dispositions)')
+      .all()
+      .map((column) => column.name),
+  )
+  for (const column of [
+    'evidence_run_id',
+    'evidence_context_hash',
+    'evidence_source_commit',
+    'evidence_snippet_sha256',
+    'evidence_source_status',
+  ]) {
+    assert.ok(upgradedDispositionColumns.has(column), `缺少迁移列 ${column}`)
+  }
+  const preservedDisposition = db
+    .prepare(
+      `
+      SELECT * FROM finding_dispositions
+      WHERE subject_kind = 'legacy-seed' AND fingerprint = 'legacy-fingerprint'
+    `,
+    )
+    .get()
+  assert.equal(preservedDisposition.note, '保留旧记录')
+  assert.equal(preservedDisposition.evidence_run_id, null)
+  assert.equal(preservedDisposition.evidence_context_hash, '')
+  upsertDisposition(db, {
+    subjectKind: 'probe',
+    subjectId: 1,
+    fingerprint: 'provenance-probe',
+    status: 'fixed',
+    actorId: null,
+    evidence: {
+      runId: 77,
+      contextHash: 'context-probe',
+      sourceCommit: 'source-commit-probe',
+      snippetSha256: 'snippet-probe',
+      sourceStatus: 'available',
+    },
+  })
+  upsertDisposition(db, {
+    subjectKind: 'probe',
+    subjectId: 1,
+    fingerprint: 'provenance-probe',
+    status: 'confirmed',
+    actorId: null,
+  })
+  let provenance = db
+    .prepare(
+      `
+      SELECT * FROM finding_dispositions
+      WHERE subject_kind = 'probe' AND subject_id = 1 AND fingerprint = 'provenance-probe'
+    `,
+    )
+    .get()
+  assert.equal(provenance.evidence_run_id, 77)
+  assert.equal(provenance.evidence_context_hash, 'context-probe')
+  assert.equal(provenance.evidence_source_commit, 'source-commit-probe')
+  assert.equal(provenance.evidence_snippet_sha256, 'snippet-probe')
+  upsertDisposition(db, {
+    subjectKind: 'probe',
+    subjectId: 1,
+    fingerprint: 'provenance-probe',
+    status: 'fixed',
+    actorId: null,
+  })
+  assert.equal(
+    reopenFixedDispositions(db, {
+      subjectKind: 'probe',
+      subjectId: 1,
+      fingerprints: ['provenance-probe'],
+    }),
+    1,
+  )
+  provenance = db
+    .prepare(
+      `
+      SELECT * FROM finding_dispositions
+      WHERE subject_kind = 'probe' AND subject_id = 1 AND fingerprint = 'provenance-probe'
+    `,
+    )
+    .get()
+  assert.equal(provenance.status, 'reopened')
+  assert.equal(provenance.evidence_run_id, null)
+  assert.equal(provenance.evidence_context_hash, '')
   const timestamp = nowIso()
   const user = db
     .prepare(

@@ -16,11 +16,13 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, errorMessage } from '../api'
 import type {
   EvidenceFinding,
   EvidenceFindingsPage,
+  EvidenceSource,
+  FindingSource,
   GitLabEvidence,
   GitLabMr,
   GitLabRiskContext,
@@ -107,6 +109,7 @@ export default function GitLabRiskView({
 }) {
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [revisions, setRevisions] = useState<Record<number, string>>({})
+  const riskSourceCache = useRef(new Map<string, Promise<FindingSource>>())
   const confirmedIds = risk?.mapping.projects.map((item) => item.projectId) ?? []
   const confirmedRevisionSignature = (risk?.mapping.projects || [])
     .map((item) => `${item.projectId}:${item.primary ? '' : item.revision}`)
@@ -185,6 +188,36 @@ export default function GitLabRiskView({
       current.includes(projectId)
         ? current.filter((item) => item !== projectId)
         : [...current, projectId],
+    )
+  }
+
+  const loadRiskSource = (analysisId: number, finding: GitLabRiskFinding) => {
+    const block = Math.floor(
+      (Math.max(1, finding.line) - 1) / EVIDENCE_SOURCE_BLOCK_SIZE,
+    )
+    const key = `${analysisId}:${finding.filePath}:${block}`
+    let pending = riskSourceCache.current.get(key)
+    if (!pending) {
+      pending = api<FindingSource>(
+        `/api/gitlab/mrs/${mr.id}/risk/analyses/${analysisId}/findings/${finding.fingerprint}/source`,
+      )
+      riskSourceCache.current.set(key, pending)
+      void pending.catch(() => {
+        riskSourceCache.current.delete(key)
+      })
+    }
+    return pending.then((result) =>
+      result.available && result.range
+        ? {
+            ...result,
+            line: finding.line,
+            range: { ...result.range, focusLine: finding.line },
+            lines: result.lines.map((line) => ({
+              ...line,
+              focus: line.number === finding.line,
+            })),
+          }
+        : result,
     )
   }
 
@@ -332,6 +365,7 @@ export default function GitLabRiskView({
                       finding={finding}
                       current={analysisCurrent}
                       busy={busy}
+                      loadSource={(item) => loadRiskSource(analysis.id, item)}
                       onOpen={() => onOpenInDiff(finding.filePath)}
                       onDisposition={(status, note) =>
                         onDisposition(analysis.id, finding, status, note)
@@ -422,6 +456,7 @@ export default function GitLabRiskView({
                               current={analysisCurrent}
                               busy={busy}
                               compact
+                              loadSource={(item) => loadRiskSource(analysis.id, item)}
                               onOpen={() => onOpenInDiff(finding.filePath)}
                               onDisposition={(status, note) =>
                                 onDisposition(analysis.id, finding, status, note)
@@ -718,6 +753,124 @@ const SCAN_SCOPE_LABEL: Record<string, string> = {
 }
 
 const AUTO_EXPAND_FINDINGS = 6
+const EVIDENCE_SOURCE_BLOCK_SIZE = 20
+
+function useFindingSource(loadSource: () => Promise<FindingSource>) {
+  const [open, setOpen] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [source, setSource] = useState<FindingSource | null>(null)
+  const [expanded, setExpanded] = useState(false)
+  const toggle = async () => {
+    if (open) {
+      setOpen(false)
+      return
+    }
+    setOpen(true)
+    setError('')
+    if (source) return
+    setLoading(true)
+    try {
+      setSource(await loadSource())
+    } catch (loadError) {
+      setError(errorMessage(loadError))
+    } finally {
+      setLoading(false)
+    }
+  }
+  return { open, loading, error, source, expanded, toggle, setExpanded }
+}
+
+function FindingSourcePanel({
+  open,
+  loading,
+  error,
+  source,
+  expanded,
+  onToggleExpanded,
+}: {
+  open: boolean
+  loading: boolean
+  error: string
+  source: FindingSource | null
+  expanded: boolean
+  onToggleExpanded: () => void
+}) {
+  if (!open) return null
+  const focusLine = source?.range?.focusLine ?? 0
+  const defaultSourceLines = source
+    ? source.lines.filter(
+        (line) =>
+          line.number >= focusLine - source.contextLines &&
+          line.number <= focusLine + source.contextLines,
+      )
+    : []
+  const sourceLines = expanded && source ? source.lines : defaultSourceLines
+  return (
+    <div className="evidence-source">
+      {loading && (
+        <div className="evidence-source-status">正在读取发现所在提交的代码…</div>
+      )}
+      {error && (
+        <div className="evidence-source-unavailable">
+          <AlertTriangle size={13} />
+          <span>{error}</span>
+        </div>
+      )}
+      {source && !source.available && (
+        <div className="evidence-source-unavailable">
+          <AlertTriangle size={13} />
+          <span>{source.message || '无法读取该发现的代码证据。'}</span>
+        </div>
+      )}
+      {source?.available && source.range && (
+        <>
+          <div className="evidence-source-meta">
+            <span>{source.repositoryName || '本地仓库'}</span>
+            <span title={source.sourceCommit}>
+              提交 <code>{source.sourceCommit.slice(0, 10)}</code>
+            </span>
+            <span>
+              第 {sourceLines[0]?.number ?? source.range.startLine}–
+              {sourceLines[sourceLines.length - 1]?.number ?? source.range.endLine} 行
+            </span>
+            {source.snippetSha256 && (
+              <span title={source.snippetSha256}>
+                片段 <code>{source.snippetSha256.slice(0, 8)}</code>
+              </span>
+            )}
+          </div>
+          <div
+            className="evidence-source-code"
+            role="region"
+            aria-label={`${source.filePath} 代码片段`}
+          >
+            {sourceLines.map((line) => (
+              <div
+                className={cn('evidence-source-line', line.focus && 'focus')}
+                key={line.number}
+              >
+                <span aria-hidden="true">{line.number}</span>
+                <code>{line.text || ' '}</code>
+              </div>
+            ))}
+          </div>
+          {source.lines.length > defaultSourceLines.length && (
+            <button
+              type="button"
+              className="evidence-source-more"
+              onClick={onToggleExpanded}
+            >
+              {expanded
+                ? '收起到发现行上下文'
+                : `展开本块其余 ${source.lines.length - sourceLines.length} 行`}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
 
 function EvidencePanel({
   mrId,
@@ -842,9 +995,20 @@ function EvidencePanel({
                     {comparison.legacy.advisory} 建议（不阻断）
                   </span>
                   {scanScope && (
-                    <span title={scanScope.fallbackReason || scanScope.dependencyGraph || ''}>
+                    <span
+                      title={[
+                        scanScope.fallbackReason,
+                        scanScope.dependencyGraph,
+                        ...(scanScope.outsideScopeSources || []),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    >
                       范围 {SCAN_SCOPE_LABEL[scanScope.scope] || scanScope.scope}
                       {scanScope.targets !== null ? ` · ${scanScope.targets} 个翻译单元` : ''}
+                      {(scanScope.outsideScopeSources?.length || 0) > 0
+                        ? ` · 未覆盖 ${scanScope.outsideScopeSources?.length || 0} 个变更源文件`
+                        : ''}
                     </span>
                   )}
                 </div>
@@ -912,6 +1076,7 @@ function EvidenceFindings({
   const [pageFindings, setPageFindings] = useState<EvidenceFinding[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const sourceCache = useRef(new Map<string, Promise<EvidenceSource>>())
   const findings = offset === 0 ? item.findings : pageFindings || []
 
   const loadPage = async (nextOffset: number) => {
@@ -946,6 +1111,40 @@ function EvidenceFindings({
     if (offset > 0) await loadPage(offset)
   }
 
+  const loadSource = (finding: EvidenceFinding) => {
+    const block = Math.floor(
+      (Math.max(1, finding.line) - 1) / EVIDENCE_SOURCE_BLOCK_SIZE,
+    )
+    const key = `${finding.runId}:${finding.filePath}:${block}`
+    let pending = sourceCache.current.get(key)
+    if (!pending) {
+      pending = api<EvidenceSource>(
+        `/api/gitlab/mrs/${mrId}/evidence/findings/${finding.id}/source`,
+      )
+      sourceCache.current.set(key, pending)
+      void pending.catch(() => {
+        sourceCache.current.delete(key)
+      })
+    }
+    return pending.then((result) =>
+      result.available && result.range
+        ? {
+            ...result,
+            findingId: finding.id,
+            line: finding.line,
+            range: {
+              ...result.range,
+              focusLine: finding.line,
+            },
+            lines: result.lines.map((line) => ({
+              ...line,
+              focus: line.number === finding.line,
+            })),
+          }
+        : result,
+    )
+  }
+
   if (total === 0) return null
   const pageNumber = Math.floor(offset / limit) + 1
   const hasNextPage = offset + findings.length < total
@@ -976,6 +1175,7 @@ function EvidenceFindings({
                 current={current}
                 busy={busy}
                 onDisposition={applyDisposition}
+                loadSource={loadSource}
               />
             ))}
           </div>
@@ -1015,6 +1215,7 @@ function EvidenceFindingRow({
   current,
   busy,
   onDisposition,
+  loadSource,
 }: {
   finding: EvidenceFinding
   current: boolean
@@ -1024,11 +1225,21 @@ function EvidenceFindingRow({
     status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
     note: string,
   ) => Promise<void>
+  loadSource: (finding: EvidenceFinding) => Promise<EvidenceSource>
 }) {
   const [mode, setMode] = useState<'view' | 'actions' | 'dismiss'>(
     finding.disposition ? 'view' : 'actions',
   )
   const [note, setNote] = useState(finding.disposition?.note || '')
+  const {
+    open: sourceOpen,
+    loading: sourceLoading,
+    error: sourceError,
+    source,
+    expanded: sourceExpanded,
+    toggle: toggleSource,
+    setExpanded: setSourceExpanded,
+  } = useFindingSource(() => loadSource(finding))
   useEffect(() => {
     setMode(finding.disposition ? 'view' : 'actions')
     setNote(finding.disposition?.note || '')
@@ -1043,14 +1254,43 @@ function EvidenceFindingRow({
         <code>
           {finding.filePath}:{finding.line}
         </code>
+        <button
+          type="button"
+          className="evidence-source-toggle"
+          aria-expanded={sourceOpen}
+          disabled={sourceLoading}
+          onClick={() => void toggleSource()}
+        >
+          <FileCode2 size={12} />
+          {sourceLoading ? '读取中…' : sourceOpen ? '收起代码' : '查看代码'}
+        </button>
       </div>
       <p>{finding.message}</p>
+      <FindingSourcePanel
+        open={sourceOpen}
+        loading={sourceLoading}
+        error={sourceError}
+        source={source}
+        expanded={sourceExpanded}
+        onToggleExpanded={() => setSourceExpanded((value) => !value)}
+      />
       {disposition && mode === 'view' && (
         <div className={cn('evidence-disposition', `disposition-${disposition.status}`)}>
-          <span>
-            <Check size={12} /> {DISPOSITION_LABEL[disposition.status] || disposition.status}
-            {disposition.note ? ` · ${disposition.note}` : ''}
-          </span>
+          <div className="evidence-disposition-copy">
+            <span>
+              <Check size={12} /> {DISPOSITION_LABEL[disposition.status] || disposition.status}
+              {disposition.note ? ` · ${disposition.note}` : ''}
+            </span>
+            {disposition.evidence && (
+              <small title={disposition.evidence.contextHash}>
+                依据运行 #{disposition.evidence.runId} · 提交{' '}
+                {disposition.evidence.sourceCommit.slice(0, 10)}
+                {disposition.evidence.snippetSha256
+                  ? ` · 片段 ${disposition.evidence.snippetSha256.slice(0, 8)}`
+                  : ' · 未内嵌代码片段'}
+              </small>
+            )}
+          </div>
           {current && (
             <button type="button" onClick={() => setMode('actions')}>
               修改处置
@@ -1119,6 +1359,7 @@ function RiskFindingCard({
   current,
   busy,
   compact = false,
+  loadSource,
   onOpen,
   onDisposition,
 }: {
@@ -1126,6 +1367,7 @@ function RiskFindingCard({
   current: boolean
   busy: string
   compact?: boolean
+  loadSource: (finding: GitLabRiskFinding) => Promise<FindingSource>
   onOpen: () => void
   onDisposition: (
     status: 'confirmed' | 'dismissed' | 'fixed' | 'reopened',
@@ -1136,6 +1378,15 @@ function RiskFindingCard({
     finding.disposition ? 'view' : 'actions',
   )
   const [note, setNote] = useState(finding.disposition?.note || '')
+  const {
+    open: sourceOpen,
+    loading: sourceLoading,
+    error: sourceError,
+    source,
+    expanded: sourceExpanded,
+    toggle: toggleSource,
+    setExpanded: setSourceExpanded,
+  } = useFindingSource(() => loadSource(finding))
 
   useEffect(() => {
     if (finding.disposition) {
@@ -1171,10 +1422,22 @@ function RiskFindingCard({
             </span>
             <span>{finding.confidence}</span>
           </div>
-          <button type="button" className="risk-finding-location" onClick={onOpen}>
-            <FileCode2 size={12} />
-            {finding.filePath}:{finding.line}
-          </button>
+          <div className="risk-finding-location-row">
+            <button type="button" className="risk-finding-location" onClick={onOpen}>
+              <FileCode2 size={12} />
+              {finding.filePath}:{finding.line}
+            </button>
+            <button
+              type="button"
+              className="evidence-source-toggle"
+              aria-expanded={sourceOpen}
+              disabled={sourceLoading}
+              onClick={() => void toggleSource()}
+            >
+              <FileCode2 size={12} />
+              {sourceLoading ? '读取中…' : sourceOpen ? '收起代码' : '查看代码'}
+            </button>
+          </div>
         </div>
       </div>
       <p>{finding.message}</p>
@@ -1182,6 +1445,14 @@ function RiskFindingCard({
         <strong>建议核对</strong>
         <span>{finding.reviewQuestion}</span>
       </div>
+      <FindingSourcePanel
+        open={sourceOpen}
+        loading={sourceLoading}
+        error={sourceError}
+        source={source}
+        expanded={sourceExpanded}
+        onToggleExpanded={() => setSourceExpanded((value) => !value)}
+      />
       {finding.disposition && mode === 'view' && (
         <div className={`risk-disposition ${finding.disposition.status}`}>
           {['confirmed', 'fixed'].includes(finding.disposition.status) ? (

@@ -314,6 +314,7 @@ export function dispositionView(row, now = new Date().toISOString()) {
   if (!row) return null
   const expiresAt = row.expires_at || null
   const expired = Boolean(expiresAt) && String(expiresAt) < now
+  const evidenceRunId = Number(row.evidence_run_id) || 0
   return {
     status: row.status,
     effectiveStatus: expired ? 'expired' : row.status,
@@ -324,5 +325,16 @@ export function dispositionView(row, now = new Date().toISOString()) {
     expiresAt,
     expired,
     updatedAt: row.updated_at ?? row.updatedAt ?? null,
+    ...(evidenceRunId
+      ? {
+          evidence: {
+            runId: evidenceRunId,
+            contextHash: row.evidence_context_hash || '',
+            sourceCommit: row.evidence_source_commit || '',
+            snippetSha256: row.evidence_snippet_sha256 || '',
+            sourceStatus: row.evidence_source_status || '',
+          },
+        }
+      : {}),
   }
 }

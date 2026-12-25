@@ -186,7 +186,13 @@ export function reopenFixedDispositions(
   const update = db.prepare(
     `
     UPDATE finding_dispositions
-    SET status = 'reopened', updated_at = ?
+    SET status = 'reopened',
+        evidence_run_id = NULL,
+        evidence_context_hash = '',
+        evidence_source_commit = '',
+        evidence_snippet_sha256 = '',
+        evidence_source_status = '',
+        updated_at = ?
     WHERE subject_kind = ? AND subject_id = ? AND fingerprint = ? AND status = 'fixed'
   `,
   )
@@ -390,22 +396,57 @@ export function subjectDispositionMap(db, subjectKind, subjectId, now = nowIso()
 
 export function upsertDisposition(
   db,
-  { subjectKind, subjectId, fingerprint, status, note = '', actorId, expiresAt = null },
+  {
+    subjectKind,
+    subjectId,
+    fingerprint,
+    status,
+    note = '',
+    actorId,
+    expiresAt = null,
+    evidence = null,
+  },
 ) {
   const timestamp = nowIso()
+  const requestedEvidenceRunId = Number(evidence?.runId)
+  const evidenceRunId =
+    Number.isInteger(requestedEvidenceRunId) && requestedEvidenceRunId > 0
+      ? requestedEvidenceRunId
+      : null
   db.prepare(
     `
     INSERT INTO finding_dispositions (
       subject_kind, subject_id, fingerprint, status, note, decided_by, decided_at,
-      expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      expires_at, created_at, updated_at, evidence_run_id, evidence_context_hash,
+      evidence_source_commit, evidence_snippet_sha256, evidence_source_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(subject_kind, subject_id, fingerprint) DO UPDATE SET
       status = excluded.status,
       note = excluded.note,
       decided_by = excluded.decided_by,
       decided_at = excluded.decided_at,
       expires_at = excluded.expires_at,
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at,
+      evidence_run_id = COALESCE(
+        excluded.evidence_run_id,
+        finding_dispositions.evidence_run_id
+      ),
+      evidence_context_hash = CASE
+        WHEN excluded.evidence_run_id IS NULL THEN finding_dispositions.evidence_context_hash
+        ELSE excluded.evidence_context_hash
+      END,
+      evidence_source_commit = CASE
+        WHEN excluded.evidence_run_id IS NULL THEN finding_dispositions.evidence_source_commit
+        ELSE excluded.evidence_source_commit
+      END,
+      evidence_snippet_sha256 = CASE
+        WHEN excluded.evidence_run_id IS NULL THEN finding_dispositions.evidence_snippet_sha256
+        ELSE excluded.evidence_snippet_sha256
+      END,
+      evidence_source_status = CASE
+        WHEN excluded.evidence_run_id IS NULL THEN finding_dispositions.evidence_source_status
+        ELSE excluded.evidence_source_status
+      END
   `,
   ).run(
     subjectKind,
@@ -418,6 +459,11 @@ export function upsertDisposition(
     expiresAt,
     timestamp,
     timestamp,
+    evidenceRunId,
+    String(evidence?.contextHash || ''),
+    String(evidence?.sourceCommit || ''),
+    String(evidence?.snippetSha256 || ''),
+    String(evidence?.sourceStatus || ''),
   )
   return subjectDispositionMap(db, subjectKind, subjectId).get(fingerprint) || null
 }

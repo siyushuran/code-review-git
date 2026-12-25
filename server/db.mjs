@@ -504,6 +504,11 @@ export function initDatabase(dbPath) {
       expires_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      evidence_run_id INTEGER,
+      evidence_context_hash TEXT NOT NULL DEFAULT '',
+      evidence_source_commit TEXT NOT NULL DEFAULT '',
+      evidence_snippet_sha256 TEXT NOT NULL DEFAULT '',
+      evidence_source_status TEXT NOT NULL DEFAULT '',
       PRIMARY KEY (subject_kind, subject_id, fingerprint)
     );
 
@@ -680,6 +685,21 @@ export function initDatabase(dbPath) {
   }
   if (!evidenceRunColumns.some((column) => column.name === 'raw_report_sha256')) {
     db.exec("ALTER TABLE evidence_runs ADD COLUMN raw_report_sha256 TEXT NOT NULL DEFAULT ''")
+  }
+  const dispositionColumns = db.prepare('PRAGMA table_info(finding_dispositions)').all()
+  const dispositionColumnNames = new Set(dispositionColumns.map((column) => column.name))
+  if (!dispositionColumnNames.has('evidence_run_id')) {
+    db.exec('ALTER TABLE finding_dispositions ADD COLUMN evidence_run_id INTEGER')
+  }
+  for (const [name, definition] of [
+    ['evidence_context_hash', "TEXT NOT NULL DEFAULT ''"],
+    ['evidence_source_commit', "TEXT NOT NULL DEFAULT ''"],
+    ['evidence_snippet_sha256', "TEXT NOT NULL DEFAULT ''"],
+    ['evidence_source_status', "TEXT NOT NULL DEFAULT ''"],
+  ]) {
+    if (!dispositionColumnNames.has(name)) {
+      db.exec(`ALTER TABLE finding_dispositions ADD COLUMN ${name} ${definition}`)
+    }
   }
 
   const riskColumns = db.prepare('PRAGMA table_info(gitlab_risk_analyses)').all()

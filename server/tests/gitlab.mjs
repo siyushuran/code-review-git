@@ -138,7 +138,7 @@ function mr81() {
     id: 7081,
     iid: 81,
     project_id: 202,
-    title: '其他项目里可合并但不属于当前队列的 MR',
+    title: '其他项目里当前用户可合并的 MR',
     author: { id: 341, username: 'otheruser', name: '其他作者' },
     reviewers: [],
     assignees: [],
@@ -264,6 +264,10 @@ const gitlab = createServer(async (req, res) => {
     return
   }
   if (method === 'GET' && pathname === '/api/v4/projects/101/merge_requests/80/diffs') {
+    send(res, 200, [])
+    return
+  }
+  if (method === 'GET' && pathname === '/api/v4/projects/202/merge_requests/81/diffs') {
     send(res, 200, [])
     return
   }
@@ -481,8 +485,8 @@ try {
 
   const sync = await request('POST', `/api/gitlab/connections/${connectionId}/sync`, {}, cookie)
   assert.equal(sync.status, 200, JSON.stringify(sync.data))
-  assert.equal(sync.data.discovered, 3)
-  assert.equal(sync.data.synced, 3)
+  assert.equal(sync.data.discovered, 4)
+  assert.equal(sync.data.synced, 4)
   assert.equal(sync.data.failures, 0)
 
   const rotated = await request(
@@ -506,14 +510,17 @@ try {
     cookie,
   )
   assert.equal(resync.status, 200, JSON.stringify(resync.data))
-  assert.equal(resync.data.discovered, 3)
-  assert.equal(resync.data.synced, 3)
+  assert.equal(resync.data.discovered, 4)
+  assert.equal(resync.data.synced, 4)
 
   const listed = await request('GET', '/api/gitlab/mrs', undefined, cookie)
   assert.equal(listed.status, 200)
-  assert.equal(listed.data.mrs.length, 3)
+  assert.equal(listed.data.mrs.length, 4)
   assert.equal(listed.data.mrs.some((mr) => mr.iid === 78), false)
-  assert.equal(listed.data.mrs.some((mr) => mr.iid === 81), false)
+  const otherProjectMergeable = listed.data.mrs.find((mr) => mr.iid === 81)
+  assert.ok(otherProjectMergeable)
+  assert.equal(otherProjectMergeable.author.username, 'otheruser')
+  assert.equal(otherProjectMergeable.reviewers.length, 0)
   const mergeable = listed.data.mrs.find((mr) => mr.iid === 80)
   assert.ok(mergeable)
   assert.equal(mergeable.author.username, 'zhangzhipeng')

@@ -964,6 +964,20 @@ export function createApplication(options = {}) {
     },
   )
 
+  addRoute(
+    routes,
+    'GET',
+    '/api/gitlab/mrs/:id/evidence/findings/:findingId/source',
+    async (ctx) => {
+      const result = await gitlabService.getMrEvidenceFindingSource(
+        ctx.user.id,
+        Number(ctx.params.id),
+        Number(ctx.params.findingId),
+      )
+      sendJson(ctx.res, 200, result)
+    },
+  )
+
   addRoute(routes, 'POST', '/api/gitlab/mrs/:id/evidence/:kind/run', async (ctx) => {
     const result = await gitlabService.startMrEvidence(
       ctx.user.id,
@@ -1015,6 +1029,21 @@ export function createApplication(options = {}) {
         await ctx.body(),
       )
       sendJson(ctx.res, 200, risk)
+    },
+  )
+
+  addRoute(
+    routes,
+    'GET',
+    '/api/gitlab/mrs/:id/risk/analyses/:analysisId/findings/:fingerprint/source',
+    async (ctx) => {
+      const result = await gitlabService.getMrRiskFindingSource(
+        ctx.user.id,
+        Number(ctx.params.id),
+        Number(ctx.params.analysisId),
+        ctx.params.fingerprint,
+      )
+      sendJson(ctx.res, 200, result)
     },
   )
 

@@ -380,6 +380,7 @@ function readScanPlanSummary(planFile) {
     projectUnits: null,
     dependencyGraph: '',
     fallbackReason: '',
+    outsideScopeSources: [],
   }
   if (!planFile || !existsSync(planFile)) return fallback
   try {
@@ -393,6 +394,9 @@ function readScanPlanSummary(planFile) {
       projectUnits: Number.isInteger(plan.projectUnits) ? plan.projectUnits : null,
       dependencyGraph: String(plan.dependencyGraph || '').slice(0, 80),
       fallbackReason: String(plan.fallbackReason || '').slice(0, 300),
+      outsideScopeSources: Array.isArray(plan.outsideScopeSources)
+        ? plan.outsideScopeSources.map(String).slice(0, 100)
+        : [],
     }
   } catch {
     return fallback
