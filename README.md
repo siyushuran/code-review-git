@@ -46,6 +46,8 @@ npm start
 
 常用环境变量：`PORT`、`HOST`、`STACKGATE_DATA_DIR`、`STACKGATE_DB`、`STACKGATE_SECRET_KEY`。Windows 启动脚本会应用系统代理和 `data/certs/` 中的内部 CA；完整配置、备份与排障见 [运行手册](docs/operations.md)。
 
+Windows 常驻或可信局域网运行可用 `powershell -ExecutionPolicy Bypass -File .\scripts\start-stackgate.ps1`；脚本默认监听 `0.0.0.0:8787`，日志写入 `data/logs/`，并阻止同一用户会话重复启动。直接 `npm start` 仍只监听 `127.0.0.1`；跨网段或不可信网络应放在 HTTPS 反向代理后。
+
 ## 主要流程
 
 ### GitLab MR

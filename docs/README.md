@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [产品功能清单](product-features.md) | 用户、测试、产品 | 当前页面与实际能力、状态语义、明确未实现项 |
 | [架构与数据模型](architecture.md) | 开发、维护者 | 模块边界、核心流程、API 分组、SQLite 数据模型 |
-| [运行与验证手册](operations.md) | 部署者、维护者 | 环境变量、启动、TLS/代理、备份、迁移、测试与排障 |
+| [运行与验证手册](operations.md) | 部署者、维护者 | 环境变量、本机/Windows 常驻与局域网启动、TLS/代理、备份、迁移、测试与排障 |
 | [跨域依据](research/cross-domain-evidence.md) | 产品、架构 | 跨领域问题映射与外部标准/论文核实 |
 | [后续方向](research/roadmap.md) | 产品、开发 | 当前基线、尚未实现的 P1/P2 能力与验收标准 |
 

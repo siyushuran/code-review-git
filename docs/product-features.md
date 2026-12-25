@@ -1,6 +1,6 @@
 # 产品功能清单
 
-更新日期：2026-12-23
+更新日期：2026-12-25
 
 ## 页面与入口
 
@@ -22,7 +22,8 @@
 ### 连接与队列
 
 - 每个本地账户独立连接 GitLab，连接与缓存只对该账户可见。
-- Token 先验证身份，再以 AES-256-GCM 加密存储；API 不返回明文。
+- 完成首个管理员初始化后，登录页允许本地账户自助注册；新账户默认只有 `developer` 角色且无安全等级资质，由管理员后续授权。
+- Token 先验证身份，再以 AES-256-GCM 加密保存；校验依次尝试 `PRIVATE-TOKEN` 与 `Bearer` 并保存成功方式，不依赖 `glpat`/`sa` 等前缀判断；API 不返回明文。
 - 手动同步可见的开放 MR，并按 GitLab 用户身份与详情/审批权限复核；当前用户为 author、reviewer、assignee、可批准，或详情明确标记 `user.can_merge=true` 的 MR 进入队列。
 - 缓存 MR、真实 Diff、discussions、approvals、labels、reviewers/assignees 和流水线摘要。
 - MR 详情可直接向 GitLab 发布行级评论、回复、解决/重开 discussion、总评 Note、Approve/Unapprove。
@@ -114,6 +115,8 @@ MR 风险页提供独立的“运行时门禁证据”区，与风险档案分�
 | 外部 SARIF 扫描 | 源提交与基线提交各运行一次，退出码为 0 且解析 SARIF 2.1；error/critical 作为强制发现，仅本次新增未豁免强制项阻断 |
 | 资源占用 | 命令退出码为 0，解析 Flash/RAM/Stack/Heap JSON 并比较预算 |
 
+内部静态规则只匹配评审 Diff 中新增的非二进制文本行，不是 AST 或编译分析，注释与字符串中的文本也可能命中：`SG-UNSAFE-API`（强制）匹配 `gets/strcpy/strcat/sprintf/vsprintf`，`SG-DYNAMIC-MEMORY`（默认强制）匹配 `malloc/calloc/realloc/free`，项目显式允许动态内存后降为建议，`SG-PENDING-MARKER`（建议）匹配 `TODO/FIXME/XXX`。项目可通过 `disabledRules` 禁用指定规则。
+
 门禁在独立临时检出中运行，命令绑定具体评审提交。外部扫描通过稳定指纹比较源/基线 SARIF，只持久化新增发现，存量项以汇总计数保留；基线不可用或比较不完整不算通过。IAR/Parasoft MISRA 扫描在源文件变更时仅扫描变更翻译单元，头文件变更时按 IAR/Ninja 包含依赖选取受影响翻译单元，依赖不可靠或 `.ewp` 工程配置变化时回退全量扫描。必需门禁未配置、未执行、失败、报告缺失、指标缺失或证据已过期都不会算通过。本地评审与 GitLab MR 共享 `GateTarget`、统一 Evidence 记录和 `finding_dispositions` 处置生命周期。
 
 GC9005 当前先覆盖 CPU0 Eclipse 工程：包装脚本用 RT-ThreadStudio headless build 生成构建文件和 `.d` 依赖，C 与 C++ 翻译单元分别运行 Parasoft MISRA C:2012 和 MISRA C++:2008 并合并 SARIF。仅扫描受变更影响的翻译单元；CPU0 之外仍有构建工程未纳入，页面只代表本次配置的 CPU0 范围。
@@ -134,4 +137,4 @@ GC9005 当前先覆盖 CPU0 Eclipse 工程：包装脚本用 RT-ThreadStudio hea
 - 工作台与质量洞察读取 SQLite 中的真实本地评审、门禁与 GitLab 缓存。
 - 本地评审支持 Markdown 报告导出和追溯 CSV 下载。
 - GitLab 本地“已读”进度存浏览器 `localStorage`，按 `mr id + head SHA` 隔离；其他业务状态存服务端。
-- 尚未实现：自动门禁触发、GitLab Commit Status 写回、工具链/镜像指纹签名、AI 评审、Webhook、OAuth、Gitea、原生需求系统连接器、集群高可用。
+- 生产服务可由同一实例向可信局域网开放，账户和 GitLab 连接仍按本地用户隔离；HTTP 直连只适用于可信网络，跨网段或对外访问需 HTTPS 反向代理或零信任入口。尚未实现：自动门禁触发、GitLab Commit Status 写回、工具链/镜像指纹签名、AI 评审、Webhook、OAuth、Gitea、原生需求系统连接器、集群高可用。

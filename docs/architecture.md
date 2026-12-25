@@ -1,6 +1,6 @@
 # 架构与数据模型
 
-更新日期：2026-12-23
+更新日期：2026-12-25
 
 ## 运行形态
 
@@ -8,6 +8,7 @@
 - **服务端**：Node.js 24 内置 `node:http`，入口 `server/index.mjs`，由 `scripts/server.mjs` 托管 API 与 `dist/`。
 - **存储**：SQLite（`node:sqlite`，WAL），默认 `data/stackgate.db`；产物在 `data/artifacts/`，远程仓库镜像在 `data/repos/`。
 - **开发模式**：`scripts/dev.mjs` 同时启动 API `8787` 与 Vite `5173`。
+- **Windows 常驻模式**：`scripts/start-stackgate.ps1` 用会话互斥量保证单实例，隐藏启动 `scripts/server.mjs`，默认监听 `0.0.0.0:8787` 并把日志写入 `data/logs/`；系统开机任务由部署者自行配置。
 - **身份**：本地账户 + HttpOnly/SameSite=Strict 会话 Cookie；完成首个管理员初始化后允许登录页自助注册，新账户默认仅拥有 `developer` 角色且无安全等级资质；GitLab Token 只存服务端密文。
 
 ## 代码地图
@@ -46,6 +47,8 @@
 ```
 
 同步是手动触发；写回后重新同步对应 MR。平台不执行合并。
+
+连接校验不解释令牌前缀，而是依次以 `PRIVATE-TOKEN` 和 `Authorization: Bearer` 调用 `/api/v4/user`，首个成功方式随密文一起保存；后续请求沿用该方式。令牌明文只存在于服务端解密后的请求内存中，不返回浏览器或写日志。
 
 ### 2. GitLab MR 风险分析
 
@@ -164,7 +167,7 @@ review(source_commit, merge_base)
 
 | 分组 | 主要路由 |
 | --- | --- |
-| 健康与认证 | `GET /api/health`、`/api/auth/status`；`POST /api/auth/setup`、`login`、`logout` |
+| 健康与认证 | `GET /api/health`、`/api/auth/status`；`POST /api/auth/setup`、`register`、`login`、`logout` |
 | 团队与策略 | `GET/POST/PUT /api/users...`、`GET /api/policies`、`PUT /api/policies/:level` |
 | 项目 | `GET/POST /api/projects`、`PUT /api/projects/:id`、`POST .../refresh`、`GET .../refs` |
 | 本地评审 | `GET/POST /api/reviews`、Diff、viewed、comments、replies、checklist、reviewers、decision |

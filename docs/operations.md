@@ -1,6 +1,6 @@
 # 运行与验证手册
 
-更新日期：2026-12-23
+更新日期：2026-12-25
 
 ## 环境
 
@@ -29,6 +29,16 @@ npm start
 
 `npm start` 由 Node 同时托管 API 与 `dist/`，默认从 `http://127.0.0.1:8787/` 访问。
 
+Windows 常驻或可信局域网运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-stackgate.ps1
+```
+
+- 该脚本默认使用 `HOST=0.0.0.0`、`PORT=8787`，隐藏启动 Node 并等待其退出；调用终端会保持前台，标准输出和错误分别写入 `data/logs/stackgate.log`、`stackgate.error.log`，启动异常写入 `stackgate.startup-error.log`。
+- `Local\StackGateServer` 互斥量阻止同一 Windows 会话重复启动脚本；需要开机自动运行时，由任务计划或启动项调用该脚本，仓库不自动安装系统任务。
+- 局域网直连只适合可信网络；防火墙仅放行必要网段，跨网段、访客网络或长期使用应配置 HTTPS 反向代理或零信任入口。
+
 完成首个管理员初始化后，登录页开放本地账户自助注册。注册账户默认仅拥有 `developer` 角色，不自动获得功能安全资质或管理员权限，需由管理员在“团队与资质”中调整。
 
 ## 配置项
@@ -37,15 +47,18 @@ npm start
 | --- | --- | --- |
 | `PORT` | API/生产 HTTP 端口 | `8787` |
 | `STACKGATE_PORT` | `PORT` 未设置时的端口别名 | 未设置 |
-| `HOST` | 监听地址 | `127.0.0.1` |
+| `HOST` | 监听地址 | 直接启动为 `127.0.0.1`；`start-stackgate.ps1` 默认为 `0.0.0.0` |
 | `STACKGATE_DATA_DIR` | 数据库、密钥、产物、镜像根目录 | `./data` |
 | `STACKGATE_DB` | 单独覆盖 SQLite 文件路径 | `<data>/stackgate.db` |
 | `STACKGATE_SECRET_KEY` | 32 字节 Token 加密密钥，64 位 hex 或 base64 | 自动创建 `<data>/.secret.key` |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Node 代理；已有值优先，否则读取系统代理 | 继承环境/系统设置 |
 | `NODE_EXTRA_CA_CERTS` | 额外 CA bundle | 合并 `<data>/certs/*.pem|crt` |
 | `CHROME_PATH` | UI 验证用浏览器路径 | `C:\Program Files\Google\Chrome\Application\chrome.exe` |
+| `TEMP` / `TMP` | 系统临时目录；隔离检出使用其下 `stackgate-checkouts` | 继承系统设置 |
 
 生产部署应显式提供 `STACKGATE_SECRET_KEY` 并单独备份；密钥丢失会导致已有 GitLab Token 无法解密。`PORT`、`HOST` 等由启动包装脚本传给 API。
+
+没有独立的检出目录配置项。门禁临时检出固定放在 `os.tmpdir()/stackgate-checkouts`，正常完成或抛错时由 `finally` 删除；进程被强杀或崩溃时可能遗留，因此修改 `TEMP`/`TMP` 会同时影响 IAR、C/C++test、Git 等子进程，不能只移动 StackGate 的检出目录。
 
 ## 代理与内部 CA
 
@@ -89,7 +102,7 @@ node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 4. `server/tests/scan-baseline.mjs`：扫描范围选择/依赖回退、稳定指纹差分、存量强制项不阻断、本次新增强制项阻断、基线报告缺失不算通过。
 5. `server/tests/scan-eclipse.mjs`：CPU0 Eclipse `.d` 解析、Windows 盘符转义、受影响翻译单元选择、资源名冲突防护和 BDF 工程相对路径改写。
 6. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
-7. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
+7. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的五维规则、函数范围、只检索非测试源码的同仓引用与截断语义、跨仓同名候选、独立提交、subject 变化和缺提交覆盖率。
 8. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复、风险发现代码片段绑定分析提交与缺提交/非法参数/权限处理及非管理员拒绝。
 
 UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、五类门禁证据面板、大量发现默认折叠与分页替换、门禁与风险发现代码片段按需展开（含收起）及同块共享加载、外部扫描新增/存量与范围展示、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
@@ -99,6 +112,7 @@ UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifact
 | 现象 | 检查与处理 |
 | --- | --- |
 | GitLab MR 未显示 | 当前用户必须是 author、reviewer、assignee，或 MR 详情明确标记 `user.can_merge=true`；列表字段只用于发现候选，不用于最终权限判断。确认 Token scope、VPN/代理、同步记录 `discovered/synced/skipped/warnings` |
+| GitLab Token 前缀不是 `glpat` | 不按前缀判断令牌类型；连接校验会依次尝试 `PRIVATE-TOKEN` 与 `Authorization: Bearer`，保存成功的方式。令牌仍需被实例或网关接受并具备 `api` scope，内容不得写入日志或聊天 |
 | 风险页没有分析 | 先确认至少一个本地项目映射；主仓库固定 MR head SHA，关联仓库填写可解析的 SHA/分支/标签 |
 | 风险页门禁证据无法运行 | 确认已人工确认项目映射，且主项目本地仓库可读并包含 MR head 提交；取证不会自动 fetch，需管理员刷新仓库或外部安全拉取提交 |
 | 自动映射不正确 | 映射只是建议；核对项目 `origin`、MR 项目路径后人工调整顺序或项目 |
