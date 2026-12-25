@@ -84,20 +84,21 @@ node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 `npm run test:server` 实际依次运行：
 
 1. `server/tests/integration.mjs`：临时 Git 仓库、GCC 构建/测试、覆盖率、SARIF、资源预算、豁免、产物、哈希审计、引用漂移。
-2. `server/tests/evidence.mjs`：统一 `GateTarget`/Evidence 持久化、策略变化后过期与重跑、`missing_report`/`missing_metrics` 区分、原始报告 SHA-256、证据发现聚合上限与分页接口、GitLab MR 手动取证与映射变化过期、修复后重开。
+2. `server/tests/evidence.mjs`：统一 `GateTarget`/Evidence 持久化、策略变化后过期与重跑、`missing_report`/`missing_metrics` 区分、原始报告 SHA-256、证据发现聚合上限与分页接口、按扫描提交读取代码证据及缺失文件/租户隔离、处置保存证据运行/提交/摘要及不可用原因、GitLab MR 手动取证与映射变化过期、修复后重开。
 3. `server/tests/evidence-migration.mjs`：旧门禁迁移标记 `legacy`/过期、运行中证据跨重启回收、审计链和外键。
 4. `server/tests/scan-baseline.mjs`：扫描范围选择/依赖回退、稳定指纹差分、存量强制项不阻断、本次新增强制项阻断、基线报告缺失不算通过。
-5. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
-6. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
-7. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复及非管理员拒绝。
+5. `server/tests/scan-eclipse.mjs`：CPU0 Eclipse `.d` 解析、Windows 盘符转义、受影响翻译单元选择、资源名冲突防护和 BDF 工程相对路径改写。
+6. `server/tests/gitlab.mjs`：模拟 GitLab API、Token 加密、队列过滤、讨论/批准写回、项目映射、修订解析、风险并发、策略/Diff/规则过期、处置和租户隔离。
+7. `server/tests/gitlab-risk.mjs`：真实临时 Git 仓库中的函数范围、30 条引用截断下的完整测试检索、跨仓候选、独立提交、subject 变化、缺提交覆盖率。
+8. `server/tests/gitlab-risk-refresh.mjs`：真实临时 Git 远端、管理员仓库刷新与重新分析、提交补齐后上下文恢复、风险发现代码片段绑定分析提交与缺提交/非法参数/权限处理及非管理员拒绝。
 
-UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、五类门禁证据面板、大量发现默认折叠与分页替换、外部扫描新增/存量与范围展示、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
+UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifacts/real-*.png`。GitLab UI 脚本验证默认风险首屏、五类门禁证据面板、大量发现默认折叠与分页替换、门禁与风险发现代码片段按需展开（含收起）及同块共享加载、外部扫描新增/存量与范围展示、自动映射、人工确认、手动分析、处置、Diff/讨论写回和移动端无横向溢出。
 
 ## 常见问题
 
 | 现象 | 检查与处理 |
 | --- | --- |
-| GitLab MR 未显示 | 当前用户必须是 author、reviewer、assignee，或与上述 MR 同项目且 MR 详情标记当前用户可合并；确认 Token scope、VPN/代理、同步记录 `discovered/synced/warnings` |
+| GitLab MR 未显示 | 当前用户必须是 author、reviewer、assignee，或 MR 详情明确标记 `user.can_merge=true`；列表字段只用于发现候选，不用于最终权限判断。确认 Token scope、VPN/代理、同步记录 `discovered/synced/skipped/warnings` |
 | 风险页没有分析 | 先确认至少一个本地项目映射；主仓库固定 MR head SHA，关联仓库填写可解析的 SHA/分支/标签 |
 | 风险页门禁证据无法运行 | 确认已人工确认项目映射，且主项目本地仓库可读并包含 MR head 提交；取证不会自动 fetch，需管理员刷新仓库或外部安全拉取提交 |
 | 自动映射不正确 | 映射只是建议；核对项目 `origin`、MR 项目路径后人工调整顺序或项目 |
@@ -105,10 +106,13 @@ UI 脚本会启动临时数据库与模拟 GitLab，并把截图写入 `artifact
 | 证据显示过期 | 项目映射、仓库状态、MR 提交/基线/Diff、策略版本或门禁设置变化；旧证据只保留追溯，需要重新运行 |
 | 证据产物下载 404 | GitLab MR 产物必须使用会话账户对应 MR 的 `/evidence/artifacts/:artifactId/download` 地址；跨账户或通用 `/api/artifacts` 访问会拒绝 |
 | 证据处置返回 409 | 该发现不属于当前上下文最新有效运行（可能映射、策略或提交已变化）；重新运行对应门禁后再处置 |
+| 发现代码片段不可用 | 门禁片段读取该次证据运行的 `source_commit`，风险片段读取该次风险分析记录的仓库提交；都不使用当前工作区。检查提示中的提交或文件缺失、源文件超过 1 MiB、二进制文件或扫描行号越界原因。该状态不影响历史发现、其余规则结果和处置记录 |
+| 证据处置依据不明 | 新处置在 `finding_dispositions.evidence_run_id`、`evidence_context_hash`、`evidence_source_commit`、`evidence_snippet_sha256`、`evidence_source_status` 与对应审计事件中保存引用；旧处置或未携带证据的风险处置留空，不伪造历史片段 |
 | 本地仓库缺少提交 | 风险页提示处由管理员点击“拉取提交并重新分析”（只 fetch 当前 MR 已确认仓库后再分析），或在外部安全拉取；风险分析本身只读，不会自动 fetch |
 | 关联仓库没有引用 | 确认填写的是该仓库自己的提交；跨仓命中只作为同名候选，不会冒充真实依赖 |
 | 门禁失败 | 查看证据运行的 `status`、`output/details`、原始报告路径与 SHA-256、超时、退出码、产物与策略阈值；外部扫描重点看 `details.comparison`（baseline/source/introduced/legacy/resolved）和 `details.scanScope`（范围、目标数、回退原因）；`not_configured`/`missing_report`/`missing_metrics`/`stale` 都不会算通过 |
 | MISRA C:2012 外部扫描不可用 | 该项目使用 Parasoft C/C++test 的 `builtin://MISRA C 2012` 规则集输出 SARIF 2.1；源提交和基线提交分别在隔离检出中初始化子模块、构建并生成 BDF，未安装工具、构建失败、BDF 缺文件、基线/源扫描失败或基线 SARIF 缺失都不会算通过。仅 C/C++ 源文件变更时只扫描 BDF 中的变更翻译单元；头文件变更时按 IAR 生成的 `compile_commands.json` 与 `.ninja_deps` 选取受影响翻译单元，依赖不可靠或 `.ewp` 工程配置变化时回退扫描全部翻译单元 |
+| CPU0 外部扫描未配置或失败 | `M2505-gc9005` 的扫描命令应调用 `%STACKGATE_APP_ROOT%\scripts\scan-parasoft-cpu0.mjs`，SARIF 路径为 `.stackgate/eclipse-misra/report.sarif`。脚本在隔离检出调用 RT-ThreadStudio `eclipsec` 构建 CPU0，再按 `.d` 选择 C/C++ 翻译单元并分别运行 `MISRA C 2012`、`MISRA C++ 2008`。检查 Eclipse/工具链/Make 路径、Eclipse 构建是否生成 `GC9005LIB.elf`、`.d` 是否完整及批次是否出现 `c++test_*.txt` 预处理问题；CPU0 之外的 `.cproject` 目前未覆盖 |
 | 外部扫描显示大量存量发现 | 基线差分只把本次新增发现写入 `evidence_findings` 并参与阻断；同指纹存量项仅计入 `details.comparison.legacy`。若整份报告都被判为新增，检查基线提交、基线报告、工具名与规则配置是否和源扫描一致 |
 | 门禁证据发现过多或页面卡顿 | 聚合响应的 `findings` 最多为前 20 条；使用 `findingsTotal`、`findingCounts`、`findingsWindow` 判断总量和下一页，完整列表调用 `GET /api/gitlab/mrs/:id/evidence/:kind/findings?runId=&offset=&limit=`（`limit` 上限 100）。页面默认折叠超过 6 条的列表并分页渲染，不要清空历史证据或一次返回全部发现 |
 | GitLab TLS 失败 | 检查代理、系统时间、证书链和 `data/certs/`；不要关闭 TLS 校验 |

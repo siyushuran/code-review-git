@@ -51,7 +51,7 @@ npm start
 ### GitLab MR
 
 1. 在“团队与资质”创建本地成员，由成员连接自己的 GitLab 账户和 Access Token。
-2. 同步“我创建”“请求我评审”“分配给我”的开放 MR；在已有上述关联 MR 的项目内，同时纳入 GitLab 标记当前用户可合并的开放 MR，并缓存原始 Diff、discussions、approvals、标签和流水线摘要。
+2. 同步可见的开放 MR，纳入当前用户为 author、reviewer、assignee、可批准或详情标记 `user.can_merge=true` 的条目，并缓存原始 Diff、discussions、approvals、标签和流水线摘要。
 3. 在详情页进行风险分析、行级评论、回复、解决 discussion、总评、Approve/Unapprove。
 4. 在风险页手动运行五类门禁证据；第一版不回写 GitLab。
 5. GitLab 始终负责合并和审批规则；平台不会自动合并或自动发布风险结论。
@@ -76,7 +76,7 @@ npm start
 
 1. 管理员接入本地仓库路径或远程 Git 地址，配置构建、测试、扫描、资源与默认分支。
 2. 评审者创建源/目标引用并锁定提交；门禁在独立临时检出中手动运行。
-3. 平台解析退出码、SARIF、覆盖率、资源预算和产物哈希；外部扫描做源/基线差分，MISRA 按变更翻译单元及 IAR/Ninja 包含依赖收敛范围，依赖不可靠时回退全量；未配置、未执行、失败、缺报告都不会算通过。
+3. 平台解析退出码、SARIF、覆盖率、资源预算和产物哈希；外部扫描做源/基线差分；M2505 的 IAR 工程按翻译单元和 Ninja 依赖收敛，GC9005 当前仅覆盖 CPU0 Eclipse 工程 `cpu0app/GC9005LIB`，按 `.d` 依赖收敛，依赖不可靠或 `.cproject` 变化时回退该工程全量；未配置、未执行、失败、缺报告都不会算通过。
 4. 策略控制角色、人数、资质、覆盖率、追溯与 SLA；作者不能批准本人评审；豁免由另一名合规 FSE 批准并到期失效。
 5. 结果为“可合并”时平台也只给结论，不自动合并。
 
@@ -91,9 +91,9 @@ node --disable-warning=ExperimentalWarning scripts/verify-real-ui.mjs
 node --disable-warning=ExperimentalWarning scripts/verify-gitlab-ui.mjs
 ```
 
-- `test:server`：本地评审集成、统一证据生命周期、外部扫描基线差分与范围选择、模拟 GitLab 集成、风险分析单测。
+- `test:server`：本地评审集成、统一证据生命周期、外部扫描基线差分与范围选择、CPU0 Eclipse `.d` 依赖解析与 BDF 规范化、模拟 GitLab 集成、风险分析单测。
 - `verify-real-ui.mjs`：真实临时数据库与生产静态前端，覆盖本地评审/门禁主流程。
-- `verify-gitlab-ui.mjs`：模拟 GitLab，覆盖队列、风险首屏/映射/分析/处置、Diff/讨论写回、批准和移动端。
+- `verify-gitlab-ui.mjs`：模拟 GitLab，覆盖队列、风险首屏/映射/分析/处置、门禁证据折叠与分页、门禁与风险发现代码片段按需展开及同块共享加载、Diff/讨论写回、批准和移动端。
 
 测试运行细节、浏览器路径和排障步骤见 [运行与验证手册](docs/operations.md)。
 
